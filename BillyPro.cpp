@@ -1,4 +1,4 @@
-// BillyPro.cpp  -  Win32 + BASS audio player  v0.9.1
+// BillyPro.cpp  -  Win32 + BASS audio player  v0.9.3
 // Compile:
 //   cl BillyPro.cpp /W3 /O2 /link bass.lib User32.lib Gdi32.lib
 //          Comctl32.lib Shell32.lib Ole32.lib Winmm.lib Uxtheme.lib
@@ -20,12 +20,14 @@
 #include <wincodec.h>
 #include <commdlg.h>
 #include <cmath>
+#include <cstdlib>
 #include <cwchar>
 #include <string>
 #include <vector>
 #include <algorithm>
 #include <random>
 #include <map>
+#include <unordered_set>
 #include "bass.h"
 #include "Resource.h"
 
@@ -46,7 +48,10 @@ extern "C" {
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "runtimeobject.lib")
+#pragma comment(lib, "Shlwapi.lib")
+#pragma comment(lib, "Msimg32.lib")   // AlphaBlend (Artwork View crossfade)
 #include <winhttp.h>
+#include <shlwapi.h>   // StrCmpLogicalW — Explorer-style natural sort
 #include <dwmapi.h>
 #include <shobjidl.h>
 
@@ -213,6 +218,7 @@ extern "C" {
 #define WM_CONV_DONE        (WM_APP + 4)   // wParam=ok count, lParam=total
 #define WM_RADIO_CONNECTED  (WM_APP + 5)   // wParam=HSTREAM (0 on failure)
 #define WM_THUMB_READY      (WM_APP + 6)   // wParam=ThumbUrlJob* (URL artwork fetched)
+#define WM_AV_ART_READY     (WM_APP + 7)   // wParam=AvArtJob* (artwork view: stream artwork fetched)
 #define ID_TRAY_RESTORE     601
 #define ID_TRAY_EXIT        602
 #ifndef IDC_STATIC
@@ -227,6 +233,7 @@ extern "C" {
 #define IDM_PLAY_PREV       2104
 #define IDM_PLAY_SHUFFLE    2105
 #define IDM_PLAY_REPEAT     2106
+#define IDM_PLAY_GOTO       2107   // scroll list to the playing track
 #define IDM_HELP_ABOUT      2301
 #define IDM_HELP_UPDATE     2303
 #define IDM_SHAZAM          2350   // Shazam menu -> Song Recognition
@@ -242,6 +249,7 @@ extern "C" {
 #define ID_SHAZ_HISTLBL     767
 // View menu
 #define IDM_VIEW_COLUMNS        2203
+#define IDM_VIEW_ARTVIEW        2204   // experimental compact Artwork View
 #define ID_COLUMNVIEW           131
 #define IDM_VIEW_DARKMODE       2201
 #define IDM_VIEW_MODERN         2202
@@ -311,7 +319,7 @@ static const wchar_t CLASS_NAME[] = L"BillyProWnd";
 static const wchar_t SEEK_CLASS[] = L"BillySeekBar";
 static const wchar_t VOL_CLASS[] = L"BillyVolBar";
 static const wchar_t APP_TITLE[] = L"BillyPro";
-static const wchar_t APP_VERSION[] = L"0.9.1";
+static const wchar_t APP_VERSION[] = L"0.9.3";
 
 HWND g_hwnd = NULL;
 HWND hListBox = NULL;
@@ -348,6 +356,7 @@ bool    g_shuffle = false;
 // Repeat mode: 0=off, 1=repeat track, 2=repeat playlist, 3=play once (stop after current)
 int     g_repeatMode = 0;
 bool    g_mono = false;
+int     g_monoMode = 0;   // Mono button mode: 0=full mono (whole track), 1=mono bass (below 120 Hz only)
 bool    g_normalize = false;
 int     g_loudMode = 1;   // Loud button mode: 0=Soft 1=Normal 2=Modern 3=Loud
 int     g_loudStreamStep = 2;  // stream loudness intensity 1..5 (right-click slider)
@@ -365,9 +374,9 @@ std::vector<std::wstring> g_mediaFolders; // all configured media root folders
 bool    g_mediaActive = false;
 bool    g_pitchEnabled = false;
 float   g_pitchSemitones = 0.0f;  // -12 to +12 semitones (CDJ-style: changes pitch + tempo)
-float   g_bbFreqLow = 30.0f;   // Hz
-float   g_bbFreqHigh = 100.0f;  // Hz
-float   g_bbGainDB = 5.0f;    // dB
+float   g_bbGainDB = 5.0f;    // dB (classic mode)
+int     g_bbMode = 0;         // BassBoost mode: 0=classic low-end boost, 1=MaxxBass sub synthesizer, 2=MaxxBoost (MaxxBass then classic)
+float   g_mxbAmount = 45.0f;  // MaxxBass sub intensity 0-100
 // Recording
 wchar_t g_recOutDir[MAX_PATH] = L"";
 // Extra DSP effects
@@ -439,6 +448,8 @@ enum HotkeyAction {
     HK_PLAYPAUSE, HK_STOP, HK_NEXT, HK_PREV, HK_SEARCH,
     HK_SHUFFLE, HK_REPEAT, HK_MONO, HK_BASSBOOST, HK_NORMALIZE,
     HK_INFO, HK_REFRESH,
+    HK_GOTOPLAYING,   // jump list to the playing track (new entries go LAST:
+                      // bindings are saved to the INI by index)
     HK_COUNT
 };
 struct HotkeyDef {
@@ -459,6 +470,7 @@ static HotkeyDef g_hotkeys[HK_COUNT] = {
     { L"Toggle Normalize",  'L', 0, 'L', 0 },
     { L"Audio Information", 'I', 0, 'I', 0 },
     { L"Refresh Playlist",  'R', 1, 'R', 1 },   // Shift+R
+    { L"Go to Playing Track", 'G', 0, 'G', 0 },
 };
 
 Theme   g_theme = LIGHT;
@@ -474,7 +486,6 @@ static WNDPROC g_OldSearchProc = NULL;
 // "…/stream.php?id=<encoded path>&token=<64 chars>" — aren't truncated.
 struct Track { wchar_t path[1024]; wchar_t display[MAX_PATH]; };
 std::vector<Track> g_playlist;
-std::vector<Track> g_savedPlaylist;  // saved when media view is active
 wchar_t g_playlistRoot[MAX_PATH] = L"";  // folder the playlist was loaded from (refresh / relative paths)
 std::vector<int>   g_shuffleOrder;
 struct UndoRemove { Track t; int idx; };
@@ -491,7 +502,7 @@ wchar_t g_browserReturnPath[MAX_PATH] = {};  // saved path to return to
 // Right-click context track index
 int  g_ctxTrackIndex  = -1;
 bool g_ctxIsBrowser   = false;          // true when context menu was opened in browser mode
-wchar_t g_ctxFilePath[MAX_PATH] = {};   // file path for the right-clicked item (works in both modes)
+wchar_t g_ctxFilePath[1024] = {};   // file path for the right-clicked item (works in both modes)
 
 HFONT  g_fontUI = NULL;
 HFONT  g_fontMono = NULL;
@@ -515,7 +526,7 @@ HWND   g_hwndInfo = NULL;   // audio info window
 HWND   g_hwndConvert = NULL; // convert window
 static HANDLE g_convThread    = NULL;
 static bool   g_convRunning   = false;
-static bool   g_convAbort     = false;
+static volatile bool g_convAbort = false;
 static DWORD  g_convStartTick = 0;
 bool   g_trayAdded    = false;   // system tray icon active
 bool   g_darkMode     = false;   // dark theme enabled
@@ -530,7 +541,7 @@ static volatile ULONGLONG g_recBytesIn = 0;    // PCM bytes fed to encoder (for 
 static FILE*   g_recLog = NULL;                // .txt log file for radio recording
 static int     g_recFormat = 0;                // 0=FLAC, 1=WAV
 static FILE*   g_recWavFile = NULL;            // WAV file handle when recording to WAV
-static DWORD   g_recWavDataBytes = 0;          // total data bytes written (for header fixup)
+static ULONGLONG g_recWavDataBytes = 0;          // total data bytes written (for header fixup)
 static HWND    hRecordBtn = NULL;
 
 // Internet Radio state (used by StopAudio/UpdateStatusBar before radio code is defined)
@@ -548,6 +559,14 @@ bool   g_dropAppend   = true;    // drag & drop appends to playlist (false = rep
 bool   g_dropLoadDir  = false;   // when dropping a file, load its entire parent folder
 bool   g_dropLoadTree = false;  // when dropping a folder, load entire directory tree recursively
 bool   g_scrollToPlaying = false; // scroll playlist to the playing track on track change
+bool   g_minToTray = false;     // minimize hides to the tray; default = stay on the taskbar
+// Experimental Artwork View (MusicBee-style compact player)
+bool   g_artViewEnabled = false;      // feature gate (Options -> Display)
+bool   g_artViewStartActive = false;  // app was closed while in Artwork View
+HWND   g_hwndArtView = NULL;
+int    g_avX = -32768, g_avY = -32768, g_avW = 440, g_avH = 560;  // -32768 = never placed
+int    g_avAnim   = 2;   // ambient animation: 0=off 1=subtle 2=normal 3=strong
+int    g_avBright = 1;   // ambient brightness: 0=darker 1=normal 2=brighter
 bool   g_shazAllowLocal  = false; // allow Song Search (Shazam) on local files, not just streams
 bool   g_globalLimiter   = true;  // master output limiter (prevents clipping even at max Loud)
 // Sets.LIVE integration (browse/stream a remote liveset library via a PHP API)
@@ -560,11 +579,13 @@ bool         g_setsReturnActive = false;       // main list holds a Sets folder 
 std::wstring g_setsReturnPath;                 // Sets folder to return to via Back
 HWND   g_hwndAssoc    = NULL;    // file associations dialog
 HWND   g_hwndOptions  = NULL;    // options dialog
+static void OptAudioSyncBassControls();   // Options dialog: Bass Boost controls follow main-window changes
 
 // Taskbar thumbnail toolbar (play/pause/skip controls)
 static ITaskbarList3* g_pTaskbar          = NULL;
 static HICON          g_thumbIcons[4]     = {};  // 0=prev, 1=play, 2=pause, 3=next
 static UINT           g_WM_TASKBARBUTTONCREATED = 0;
+static UINT           g_WM_TASKBARCREATED = 0;
 #define THUMB_BTN_PREV   0
 #define THUMB_BTN_PLAY   1
 #define THUMB_BTN_NEXT   2
@@ -581,11 +602,13 @@ void RemoveTrayIcon();
 void ShowTrayContextMenu(HWND hwnd);
 void UpdateStatusBar();
 void PlayIndex(int idx);
+static void GoToPlayingTrack();
 void UpdatePlayBtn();
 void UpdateTimeDisplays();
 void StopAudio();
 static void RadioConnectAsync(const wchar_t* url);
-static void RadioPlayFavOffset(int dir);
+static bool RadioPlayFavOffset(int dir);
+static void ColumnCacheForget(const wchar_t* path);   // Column View tag cache
 
 // libFLAC decoder struct + globals (implementation after DTS section)
 #include <FLAC/stream_decoder.h>
@@ -659,6 +682,29 @@ static int  g_sortCol = -1;
 static bool g_sortAsc = true;
 static int  g_hdrHotItem = -1;
 static std::vector<Track> g_unsortedPlaylist;
+
+// Forget any column-sort state. MUST be called whenever g_playlist is swapped
+// wholesale (library views, play history, clear playlist) — otherwise
+// "restore original order" would inject the snapshot of a DIFFERENT list into
+// the current view (worst case: restoring the main playlist while the
+// Favorites view is active, where a drag-reorder then persists the wrong
+// list into favorites.bpp).
+static void ResetSortState()
+{
+    g_unsortedPlaylist.clear();
+    g_sortCol = -1; g_sortAsc = true;
+    if (hColumnHeader) InvalidateRect(hColumnHeader, NULL, FALSE);
+}
+
+// Keep the unsorted snapshot in sync with single-track removals while a sort
+// is active (first entry with a matching path), so restoring never resurrects
+// deleted rows.
+static void SnapshotEraseByPath(const wchar_t* path)
+{
+    if (g_unsortedPlaylist.empty() || !path) return;
+    for (auto it = g_unsortedPlaylist.begin(); it != g_unsortedPlaylist.end(); ++it)
+        if (_wcsicmp(it->path, path) == 0) { g_unsortedPlaylist.erase(it); return; }
+}
 void PreloadNext();
 void SaveSettings();
 
@@ -793,6 +839,34 @@ static bool IsSetsUrl(const wchar_t* p)
     return p && wcsstr(p, L"/api/stream.php") != NULL;
 }
 
+// A saved Sets.LIVE stream URL carries the token that was current when it was built; swap in the
+// current token. Only for URLs on the configured Sets server (never send the token to other hosts).
+static std::wstring SetsUrlCurrentToken(const wchar_t* url)
+{
+    std::wstring r = url ? url : L"";
+    if (!g_setsToken[0] || !IsSetsUrl(r.c_str())) return r;
+    // Configured host: scheme and trailing '/' stripped, same as SetsHost
+    const wchar_t* sh = g_setsServer;
+    if (_wcsnicmp(sh, L"https://", 8) == 0) sh += 8;
+    else if (_wcsnicmp(sh, L"http://", 7) == 0) sh += 7;
+    size_t hl = wcslen(sh);
+    while (hl > 0 && sh[hl - 1] == L'/') hl--;
+    if (hl == 0) return r;
+    const wchar_t* uh = r.c_str();   // must be a real http(s) URL: the host is what follows the scheme at the very start
+    if (_wcsnicmp(uh, L"https://", 8) == 0) uh += 8;
+    else if (_wcsnicmp(uh, L"http://", 7) == 0) uh += 7;
+    else return r;
+    if (_wcsnicmp(uh, sh, hl) != 0 || uh[hl] != L'/') return r;   // different host (or only a prefix of it)
+    for (size_t pos = r.find(L"token="); pos != std::wstring::npos; pos = r.find(L"token=", pos + 6)) {
+        if (pos == 0 || (r[pos - 1] != L'?' && r[pos - 1] != L'&')) continue;
+        size_t vs = pos + 6, ve = r.find(L'&', vs);
+        if (ve == std::wstring::npos) ve = r.size();
+        r.replace(vs, ve - vs, g_setsToken);
+        break;
+    }
+    return r;
+}
+
 // Any URL-style track path (stream link / radio / Sets.LIVE)
 static bool IsUrlPath(const wchar_t* p)
 {
@@ -816,17 +890,27 @@ static bool IsAudio(const wchar_t* p)
 // ============================================================
 //  Playlist
 // ============================================================
-static void LibResetViewState();  // defined in the Library section below
+static void LibResetViewState();  // defined in the View stack section below
+static bool SyncCurrentIndexToPlaying();  // View stack section: point g_currentIndex at the playing track
 
 void ClearPlaylist()
 {
     g_playlist.clear(); g_shuffleOrder.clear(); g_currentIndex = -1;
-    g_unsortedPlaylist.clear(); g_sortCol = -1; g_sortAsc = true;
+    g_undoRemove.clear();   // removed tracks belong to the old list; Ctrl+Z must not insert them into the new one
+    ResetSortState();
     g_playlistRoot[0] = L'\0';
     g_setsReturnActive = false;   // leaving any Sets.LIVE view
     // Loading something new means we left any Favorites/playlist library view —
-    // clear it so the Library menu checkmark disappears.
+    // clear it (and every view saved behind it) so the Library menu checkmark disappears.
     LibResetViewState();
+    // ...and any media-browser view: the listbox is about to show tracks, so the
+    // browser model (g_browserItems) must not keep interpreting clicks on it.
+    if (g_browserActive || g_browserReturn || g_mediaActive) {
+        g_browserActive = g_browserReturn = g_mediaActive = false;
+        g_browserItems.clear();
+        if (hMediaBtn) InvalidateRect(hMediaBtn, NULL, TRUE);
+        if (g_hwnd) LayoutControls(g_hwnd);
+    }
     if (hListBox) SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
 }
 
@@ -882,11 +966,15 @@ static bool PickFolder(HWND hwndOwner, const wchar_t* title, wchar_t* outPath, i
     if (!hThread) return false;
     // Pump messages while the dialog is up — it sends messages to the owner
     // window on this thread; blocking without pumping would deadlock.
+    bool gotQuit = false; int quitCode = 0;
     for (;;) {
         DWORD w = MsgWaitForMultipleObjects(1, &hThread, FALSE, INFINITE, QS_ALLINPUT);
         if (w == WAIT_OBJECT_0 + 1) {
             MSG m;
             while (PeekMessage(&m, NULL, 0, 0, PM_REMOVE)) {
+                // Don't swallow WM_QUIT (main window closed while the picker was open):
+                // remember it and re-post it once the picker is gone.
+                if (m.message == WM_QUIT) { gotQuit = true; quitCode = (int)m.wParam; continue; }
                 TranslateMessage(&m);
                 DispatchMessage(&m);
             }
@@ -896,6 +984,7 @@ static bool PickFolder(HWND hwndOwner, const wchar_t* title, wchar_t* outPath, i
     }
     WaitForSingleObject(hThread, INFINITE);
     CloseHandle(hThread);
+    if (gotQuit) { PostQuitMessage(quitCode); return false; }
     return p.result;
 }
 
@@ -963,7 +1052,7 @@ static void FillBrowser(const wchar_t* dirIn)
     WIN32_FIND_DATA fd; HANDLE hf = FindFirstFile(pat, &fd);
     if (hf != INVALID_HANDLE_VALUE) {
         do {
-            if (fd.cFileName[0] == L'.') continue;
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 MediaBrowserItem it = {};
                 _snwprintf_s(it.path, _countof(it.path), _TRUNCATE, L"%s\\%s", dir, fd.cFileName);
@@ -980,7 +1069,7 @@ static void FillBrowser(const wchar_t* dirIn)
     hf = FindFirstFile(pat, &fd);
     if (hf != INVALID_HANDLE_VALUE) {
         do {
-            if (fd.cFileName[0] == L'.') continue;
+            if (fd.cFileName[0] == L'.' && fd.cFileName[1] == L'_') continue;  // macOS AppleDouble stubs
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
             wchar_t full[MAX_PATH];
             _snwprintf_s(full, _countof(full), _TRUNCATE, L"%s\\%s", dir, fd.cFileName);
@@ -1017,6 +1106,8 @@ static void BrowserNavigate(int idx)
         // Build playlist silently from browser audio files (for next/prev), stay in browser mode
         wchar_t clickedPath[MAX_PATH]; wcsncpy_s(clickedPath, it.path, _TRUNCATE);
         g_playlist.clear();
+        g_undoRemove.clear();
+        ResetSortState();
         g_shuffleOrder.clear();
         g_currentIndex = -1;
         int foundIdx = -1;
@@ -1035,11 +1126,12 @@ static void BrowserNavigate(int idx)
         g_browserActive = false;
         g_browserItems.clear();
         SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
-        for (auto& t : g_playlist)
-            SendMessage(hListBox, LB_ADDSTRING, 0, (LPARAM)t.display);
         RefreshListboxStars();
         if (g_hwnd) LayoutControls(g_hwnd);
-        if (foundIdx >= 0) PlayIndex(foundIdx);
+        // The list was just rebuilt (top = row 0), so the scroll snapshot in
+        // SelectPlayingTrack is meaningless — always reveal the chosen track.
+        if (foundIdx >= 0) { PlayIndex(foundIdx); GoToPlayingTrack(); }
+        else SyncCurrentIndexToPlaying();   // keep pointing at the track still playing (or -1)
     }
 }
 
@@ -1055,14 +1147,23 @@ static int BrowserListboxIndex(int playlistIdx)
     return -1;
 }
 
-// Update listbox selection for the playing track, works in both normal and browser mode
+// Update listbox selection for the playing track, works in both normal and browser mode.
+// NOTE: LB_SETSEL / LB_SETCURSEL auto-scroll the item into view on their own,
+// so when "scroll to playing track" is OFF we must snapshot the scroll
+// position and put it back — otherwise every track change yanks the user's
+// view back to the playing row (the bug the option was supposed to prevent).
 static void SelectPlayingTrack(int idx)
 {
     if (!hListBox) return;
+    int top = (int)SendMessage(hListBox, LB_GETTOPINDEX, 0, 0);
     if (g_browserActive) {
         int lbIdx = BrowserListboxIndex(idx);
         if (lbIdx >= 0) {
             SendMessage(hListBox, LB_SETCURSEL, lbIdx, 0);
+            if (g_scrollToPlaying)
+                SendMessage(hListBox, LB_SETTOPINDEX, max(0, lbIdx - 3), 0);
+            else
+                SendMessage(hListBox, LB_SETTOPINDEX, top, 0);
         }
     } else {
         SendMessage(hListBox, LB_SETSEL, FALSE, (LPARAM)-1);
@@ -1070,7 +1171,24 @@ static void SelectPlayingTrack(int idx)
         SendMessage(hListBox, LB_SETCURSEL, idx, 0);
         if (g_scrollToPlaying)
             SendMessage(hListBox, LB_SETTOPINDEX, max(0, idx - 3), 0);
+        else
+            SendMessage(hListBox, LB_SETTOPINDEX, top, 0);
     }
+}
+
+// Jump the list to the currently playing track (hotkey "G" / Play menu) —
+// unlike SelectPlayingTrack this ALWAYS scrolls, that's its whole point.
+static void GoToPlayingTrack()
+{
+    if (!hListBox || g_currentIndex < 0) return;
+    int lbIdx = g_browserActive ? BrowserListboxIndex(g_currentIndex) : g_currentIndex;
+    if (lbIdx < 0) return;
+    if (!g_browserActive) {
+        SendMessage(hListBox, LB_SETSEL, FALSE, (LPARAM)-1);
+        SendMessage(hListBox, LB_SETSEL, TRUE, (LPARAM)lbIdx);
+    }
+    SendMessage(hListBox, LB_SETCURSEL, lbIdx, 0);
+    SendMessage(hListBox, LB_SETTOPINDEX, max(0, lbIdx - 3), 0);
 }
 
 void AddTrack(const wchar_t* path)
@@ -1082,6 +1200,9 @@ void AddTrack(const wchar_t* path)
     else
         wcsncpy_s(t.display, Filename(path), _TRUNCATE);
     g_playlist.push_back(t);
+    // While a column sort is active, mirror the add into the unsorted
+    // snapshot so "restore original order" doesn't silently drop new tracks
+    if (!g_unsortedPlaylist.empty()) g_unsortedPlaylist.push_back(t);
     if (hListBox) {
         wchar_t disp[MAX_PATH + 4];
         if (!g_favActive && IsFavorite(path))
@@ -1094,6 +1215,307 @@ void AddTrack(const wchar_t* path)
 
 static std::mt19937 g_rng(std::random_device{}());
 
+// ============================================================
+//  Smart shuffle
+// ============================================================
+// Shuffle mode 1 ("Smart shuffle"): every track of the list plays exactly
+// once, in random order, before any track plays again (a "round"). Then a new
+// random round starts whose first track is never the one that just played
+// (nor, when the list is big enough, one of the last few played).
+// Tracks are identified by path, so re-sorting, filtering, removing rows or
+// switching views does not reset the round: tracks that appear join the rest
+// of the round at a random place; tracks that leave the list are skipped but
+// remembered, so they keep their place if their view comes back.
+// Next follows the round's queue; Previous walks back through what actually
+// played, and Next after Previous walks forward through it again.
+// When the tracks of the list showing now are used up, a new round starts for
+// those tracks only (also with Repeat Off: Default shuffle never stops at the
+// end of its order either); played / queued state of tracks outside that list
+// is kept, so leaving a view (Favorites, .bpp, folder) and coming back never
+// replays tracks of the other list early. Opening a view never starts a round.
+// Repeat Track and Play Once keep their meaning (PlayNext / ComputeNextIndex
+// handle them first). Mode 0 (Default) is the g_shuffleOrder permutation below, unchanged.
+int g_shuffleMode = 0;   // 0 = Default shuffle, 1 = Smart shuffle (INI [UI] ShuffleMode)
+
+static std::vector<std::wstring>        g_ssQueue;          // this round's tracks still to play (path keys, in play order)
+static std::unordered_set<std::wstring> g_ssPlayed;         // tracks played this round
+static std::vector<std::wstring>        g_ssHist;           // plays, in order (Previous walks it; capped)
+static int                              g_ssHistPos = -1;   // the g_ssHist entry playing now
+static int                              g_ssBackPos = -1;   // set by Previous: the g_ssHist entry it goes back to
+static std::vector<std::wstring>        g_ssRecent;         // the last few plays across rounds (newest last)
+static std::map<std::wstring, int>      g_ssRows;           // path key -> first row in g_playlist (cache)
+static size_t                           g_ssRowsN = (size_t)-1;   // g_playlist size the cache was built for
+static const size_t                     SS_HIST_MAX = 1000; // history entries kept
+
+// Cached result of SmartShuffleNextIndex (it runs on every 200 ms playback tick).
+// Dropped by every state change (SsDirty) and re-checked against the list and the playing track.
+static struct {
+    bool ok = false;
+    size_t n = 0;                // g_playlist size
+    std::wstring cur;            // key of the playing track
+    std::wstring first;          // key of row 0
+    int row = -1;                // the next row (-1 = none)
+    std::wstring rowKey;         // key of that row
+    bool known = false;          // the list has a track the round knows (queued or played)
+} g_ssNext;
+static void SsDirty() { g_ssNext.ok = false; }
+
+static const wchar_t* SsNowPlayingPath();   // the playing track's path or NULL (defined after g_nowPlaying)
+
+static std::wstring SsKey(const wchar_t* p)
+{
+    std::wstring k(p ? p : L"");
+    for (auto& c : k) if (c >= L'A' && c <= L'Z') c += 32;
+    return k;
+}
+
+static void SsRowsRebuild()
+{
+    g_ssRows.clear();
+    for (int i = 0; i < (int)g_playlist.size(); i++) g_ssRows.emplace(SsKey(g_playlist[i].path), i);
+    g_ssRowsN = g_playlist.size();
+}
+
+// Row of a track in the current list, -1 if the list doesn't have it
+static int SsRowOf(const std::wstring& k)
+{
+    if (g_ssRowsN != g_playlist.size()) SsRowsRebuild();
+    auto it = g_ssRows.find(k);
+    if (it == g_ssRows.end()) return -1;
+    if (it->second < (int)g_playlist.size() && SsKey(g_playlist[it->second].path) == k) return it->second;
+    SsRowsRebuild();   // rows moved since the last sync: rebuild the cache once
+    it = g_ssRows.find(k);
+    return it != g_ssRows.end() ? it->second : -1;
+}
+
+// The playing track (the now-playing record, not g_currentIndex: that can name a stale row mid view switch)
+static std::wstring SsCurKey()
+{
+    const wchar_t* p = SsNowPlayingPath();
+    return (p && p[0]) ? SsKey(p) : std::wstring();
+}
+
+// Does the round still have a track that is in the current list?
+static bool SsQueueHasVisible()
+{
+    for (auto& k : g_ssQueue) if (SsRowOf(k) >= 0) return true;
+    return false;
+}
+
+// Put 'add' (already in random order) into the queue: a random interleave puts each
+// of its tracks at a uniformly random place and keeps the order within 'add'.
+static void SsMergeRandom(std::vector<std::wstring>& add)
+{
+    if (add.empty()) return;
+    std::vector<std::wstring> res;
+    res.reserve(add.size() + g_ssQueue.size());
+    size_t a = 0, b = 0;
+    while (a < add.size() || b < g_ssQueue.size()) {
+        size_t ra = add.size() - a, rb = g_ssQueue.size() - b;
+        std::uniform_int_distribution<size_t> dist(0, ra + rb - 1);
+        if (dist(g_rng) < ra) res.push_back(std::move(add[a++]));
+        else                  res.push_back(std::move(g_ssQueue[b++]));
+    }
+    g_ssQueue.swap(res);
+}
+
+// Start a new round for the tracks of the list showing now: they count as not
+// played again and get a fresh random order. Tracks outside this list keep
+// their played / queued state. 'last' = the track that just played.
+static void SsNewListRound(const std::wstring& last)
+{
+    std::vector<std::wstring> add;
+    std::unordered_set<std::wstring> seen;
+    for (auto& t : g_playlist) {
+        std::wstring k = SsKey(t.path);
+        if (seen.insert(k).second) add.push_back(std::move(k));
+    }
+    if (add.empty()) return;
+    SsDirty();
+    for (auto& k : add) g_ssPlayed.erase(k);
+    g_ssQueue.erase(std::remove_if(g_ssQueue.begin(), g_ssQueue.end(),
+        [&](const std::wstring& k) { return seen.count(k) != 0; }), g_ssQueue.end());
+    for (size_t i = add.size(); i > 1; --i) {
+        std::uniform_int_distribution<size_t> dist(0, i - 1);
+        std::swap(add[i - 1], add[dist(g_rng)]);
+    }
+    // First track: not the one that just played, nor (lists of 3+) one of the last few
+    const size_t n = add.size();
+    if (n > 1) {
+        const size_t avoidN = (n - 1 < 3) ? n - 1 : 3;   // 2 tracks: just 'last'; 3: the last 2; more: the last 3
+        std::unordered_set<std::wstring> avoid;
+        if (!last.empty()) avoid.insert(last);
+        for (size_t i = g_ssRecent.size(); i > 0 && avoid.size() < avoidN; --i) avoid.insert(g_ssRecent[i - 1]);
+        for (size_t j = 0; j < n; j++)
+            if (!avoid.count(add[j])) { std::swap(add[0], add[j]); break; }
+    }
+    SsMergeRandom(add);
+}
+
+// Bring the round up to date with the current list (called from RebuildShuffleOrder,
+// i.e. after every list change): tracks not played yet join the rest of the round at
+// random places. Never starts a round: a list whose tracks were all played gets its
+// new round when Next needs one (SmartShuffleNewListRound).
+void SmartShuffleSync()
+{
+    SsDirty();
+    if (g_shuffleMode != 1) return;
+    SsRowsRebuild();
+    std::unordered_set<std::wstring> have(g_ssQueue.begin(), g_ssQueue.end());
+    std::vector<std::wstring> add;
+    for (auto& t : g_playlist) {
+        std::wstring k = SsKey(t.path);
+        if (g_ssPlayed.count(k) || !have.insert(k).second) continue;
+        add.push_back(std::move(k));
+    }
+    for (size_t i = add.size(); i > 1; --i) {
+        std::uniform_int_distribution<size_t> dist(0, i - 1);
+        std::swap(add[i - 1], add[dist(g_rng)]);
+    }
+    SsMergeRandom(add);
+}
+
+// Forget the round and start a new one (mode switched, settings loaded).
+// The current track counts as already played.
+void SmartShuffleReset()
+{
+    SsDirty();
+    g_ssQueue.clear(); g_ssPlayed.clear(); g_ssHist.clear();
+    g_ssHistPos = -1; g_ssBackPos = -1;
+    if (g_shuffleMode != 1) return;
+    std::wstring cur = SsCurKey();
+    if (!cur.empty()) { g_ssHist.push_back(cur); g_ssHistPos = 0; g_ssPlayed.insert(cur); }
+    SmartShuffleSync();
+}
+
+// Next found nothing in the list showing now (all its tracks played): new round for this list
+void SmartShuffleNewListRound()
+{
+    if (g_shuffleMode != 1 || g_playlist.empty()) return;
+    SsNewListRound(SsCurKey());
+}
+
+static void SsNextUpdate()
+{
+    const std::wstring cur = SsCurKey();
+    const size_t n = g_playlist.size();
+    if (g_ssNext.ok && g_ssNext.n == n && g_ssNext.cur == cur &&
+        (n == 0 || SsKey(g_playlist[0].path) == g_ssNext.first) &&
+        (g_ssNext.row < 0 || (g_ssNext.row < (int)n && SsKey(g_playlist[g_ssNext.row].path) == g_ssNext.rowKey)))
+        return;
+    int row = -1;
+    bool known = false;
+    // After Previous: walk forward through the history again
+    if (g_ssHistPos >= 0 && g_ssHistPos + 1 < (int)g_ssHist.size() &&
+        (cur.empty() || g_ssHist[g_ssHistPos] == cur)) {
+        const std::wstring& k = g_ssHist[g_ssHistPos + 1];
+        int r = SsRowOf(k);
+        if (r >= 0 && k != cur) { row = r; known = true; }
+    }
+    if (row < 0) {
+        int same = -1;   // the current track itself: only when nothing else is left (one-track list)
+        for (auto& k : g_ssQueue) {
+            int r = SsRowOf(k);
+            if (r < 0) continue;   // not in the list showing now: keeps its place
+            known = true;
+            if (k != cur) { row = r; break; }
+            if (same < 0) same = r;
+        }
+        if (row < 0) row = same;
+    }
+    if (!known)
+        for (auto& t : g_playlist) if (g_ssPlayed.count(SsKey(t.path))) { known = true; break; }
+    g_ssNext.ok = true;
+    g_ssNext.n = n;
+    g_ssNext.cur = cur;
+    g_ssNext.first = n ? SsKey(g_playlist[0].path) : std::wstring();
+    g_ssNext.row = row;
+    g_ssNext.rowKey = (row >= 0) ? SsKey(g_playlist[row].path) : std::wstring();
+    g_ssNext.known = known;
+}
+
+// The row Next will play (-1 = none). No side effects: ComputeNextIndex
+// (gapless pre-load) and PlayNext both use it, so they always agree.
+int SmartShuffleNextIndex()
+{
+    SsNextUpdate();
+    return g_ssNext.row;
+}
+
+// Does the round know the list showing now? Every synced list does; a list it never
+// saw (a radio station row) does not, and Next then uses the Default / sequential order.
+bool SmartShuffleListKnown()
+{
+    SsNextUpdate();
+    return g_ssNext.known;
+}
+
+// The row Previous goes back to in the history (-1 = at its start).
+int SmartShufflePrevIndex()
+{
+    SsDirty();
+    for (int j = g_ssHistPos - 1; j >= 0; j--) {
+        int r = SsRowOf(g_ssHist[j]);
+        if (r >= 0) { g_ssBackPos = j; return r; }
+    }
+    return -1;
+}
+
+// A track started playing (PlayIndex, gapless hand-over): record it in the round
+void SmartShuffleNotePlayed(const wchar_t* path)
+{
+    SsDirty();
+    if (g_shuffleMode != 1 || !path || !path[0]) { g_ssBackPos = -1; return; }
+    std::wstring k = SsKey(path);
+    if (g_ssBackPos >= 0 && g_ssBackPos < (int)g_ssHist.size() && g_ssHist[g_ssBackPos] == k)
+        g_ssHistPos = g_ssBackPos;                                   // Previous
+    else if (g_ssHistPos >= 0 && g_ssHistPos < (int)g_ssHist.size() && g_ssHist[g_ssHistPos] == k)
+        ;                                                            // the same track again (Repeat Track, restart)
+    else if (g_ssHistPos + 1 < (int)g_ssHist.size() && g_ssHist[g_ssHistPos + 1] == k)
+        g_ssHistPos++;                                               // Next after Previous
+    else {                                                           // a new play: drop the forward history
+        g_ssHist.resize((size_t)(g_ssHistPos + 1));
+        g_ssHist.push_back(k);
+        if (g_ssHist.size() > SS_HIST_MAX) g_ssHist.erase(g_ssHist.begin(), g_ssHist.begin() + (g_ssHist.size() - SS_HIST_MAX));
+        g_ssHistPos = (int)g_ssHist.size() - 1;
+    }
+    g_ssBackPos = -1;
+    g_ssPlayed.insert(k);
+    auto it = std::find(g_ssQueue.begin(), g_ssQueue.end(), k);
+    if (it != g_ssQueue.end()) g_ssQueue.erase(it);
+    if (g_ssRecent.empty() || g_ssRecent.back() != k) {
+        g_ssRecent.push_back(k);
+        if (g_ssRecent.size() > 8) g_ssRecent.erase(g_ssRecent.begin());
+    }
+    // This list's part of the round used up: new round for this list only
+    if (!g_playlist.empty() && !SsQueueHasVisible()) SsNewListRound(k);
+}
+
+// Shuffle button tooltip follows the mode (the tooltip window is found by its tool)
+static BOOL CALLBACK SsTipEnum(HWND w, LPARAM lp)
+{
+    wchar_t cls[64];
+    if (!GetClassName(w, cls, _countof(cls)) || _wcsicmp(cls, TOOLTIPS_CLASS) != 0) return TRUE;
+    TOOLINFO ti = { sizeof(ti) };
+    ti.hwnd = GetParent(hShuffleBtn);
+    ti.uId = (UINT_PTR)hShuffleBtn;
+    ti.lpszText = (LPWSTR)lp;
+    SendMessage(w, TTM_UPDATETIPTEXT, 0, (LPARAM)&ti);   // no-op in a tooltip without this tool
+    return TRUE;
+}
+
+void UpdateShuffleTip()
+{
+    if (!hShuffleBtn) return;
+    const wchar_t* txt = (g_shuffleMode == 1)
+        ? L"Smart Shuffle\r\nRight-click for modes"
+        : L"Shuffle\r\nRight-click for modes";
+    EnumThreadWindows(GetCurrentThreadId(), SsTipEnum, (LPARAM)txt);
+}
+// ============================================================
+//  (end Smart shuffle)
+// ============================================================
+
 void RebuildShuffleOrder()
 {
     g_shuffleOrder.resize(g_playlist.size());
@@ -1102,25 +1524,29 @@ void RebuildShuffleOrder()
         std::uniform_int_distribution<size_t> dist(0, i - 1);
         std::swap(g_shuffleOrder[i - 1], g_shuffleOrder[dist(g_rng)]);
     }
+    SmartShuffleSync();   // Smart shuffle: keep its round in step with the list
 }
 
 void LoadFolder(const wchar_t* folder)
 {
     ClearPlaylist();
     wcsncpy_s(g_playlistRoot, folder, _TRUNCATE);
-    wchar_t pat[MAX_PATH]; swprintf_s(pat, L"%s\\*.*", folder);
+    wchar_t pat[MAX_PATH + 8];
+    if (_snwprintf_s(pat, _countof(pat), _TRUNCATE, L"%s\\*.*", folder) < 0) pat[0] = 0;   // too long: empty pattern, FindFirstFile fails
     WIN32_FIND_DATA fd; HANDLE h = FindFirstFile(pat, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                wchar_t full[MAX_PATH]; swprintf_s(full, L"%s\\%s", folder, fd.cFileName);
+                wchar_t full[MAX_PATH];
+                if (_snwprintf_s(full, _countof(full), _TRUNCATE, L"%s\\%s", folder, fd.cFileName) < 0) continue;   // too long for BASS anyway
                 if (IsAudio(full)) AddTrack(full);
             }
         } while (FindNextFile(h, &fd));
         FindClose(h);
     }
     RebuildShuffleOrder();
-    if (!g_playlist.empty()) { SendMessage(hListBox, LB_SETCURSEL, 0, 0); g_currentIndex = 0; }
+    // Something still playing: point at its row if the new list has it, else keep -1 (never mark row 0 as playing)
+    if (!g_playlist.empty()) { SendMessage(hListBox, LB_SETCURSEL, 0, 0); if (!SyncCurrentIndexToPlaying() && !currentStream) g_currentIndex = 0; }
     if (g_columnView) SyncColumnView();
     UpdateStatusBar();
 }
@@ -1145,6 +1571,87 @@ void CALLBACK DSP_Mono(HDSP handle, DWORD channel, void* buffer, DWORD length, v
         m /= nch;
         for (int c = 0; c < nch; c++) buf[i + c] = m;
     }
+}
+
+// ============================================================
+//  DSP: Mono bass (g_monoMode 1) - fold only the low end to mono
+// ============================================================
+// Mid/side split: M = (L+R)/2, S = (L-R)/2. The side signal is high-passed
+// with a 4th-order Linkwitz-Riley at MONO_BASS_HZ (two cascaded identical
+// 2nd-order Butterworth sections), then L = M + S_hp, R = M - S_hp.
+// Mid is untouched, so anything already centred passes unchanged; stereo
+// content below the crossover collapses to the centre (side -6 dB at the
+// crossover, -24 dB/octave below it, ~0 dB from ~500 Hz up).
+// Remaining artefact: the side channel carries the LR4 high-pass phase
+// shift (180 deg at 120 Hz, about 87 deg at 240 Hz, 40 deg at 500 Hz,
+// 20 deg at 1 kHz, 4 deg at 5 kHz), i.e. a frequency-dependent shift of the stereo
+// image just above the crossover. Magnitudes and the mid are not affected.
+// Only the first two channels are processed; mono streams are left alone.
+static const double MONO_BASS_HZ = 120.0;
+struct MonoBassState {
+    double b0, b1, b2, a1, a2;   // one Butterworth high-pass section (both sections share it)
+    double z[2][2];              // [section][transposed direct form II state]
+    DWORD  freq;                 // sample rate the coefficients were computed for (0 = none)
+};
+static MonoBassState s_monoBass = {};
+
+static void MonoBassReset()      // called from ApplyDSP before (re)attaching
+{
+    s_monoBass.z[0][0] = s_monoBass.z[0][1] = 0.0;
+    s_monoBass.z[1][0] = s_monoBass.z[1][1] = 0.0;
+    s_monoBass.freq = 0;         // forces a coefficient recompute on the next buffer
+}
+
+static void MonoBassCoeffs(MonoBassState& s, DWORD freq)
+{
+    // RBJ cookbook high-pass, Q = 1/sqrt(2) (Butterworth)
+    const double PI_D = 3.14159265358979323846;
+    double fc = MONO_BASS_HZ;
+    if (fc > freq * 0.45) fc = freq * 0.45;      // absurdly low rates: stay below Nyquist
+    double w0 = 2.0 * PI_D * fc / (double)freq;
+    double cw = cos(w0), alpha = sin(w0) / (2.0 * 0.70710678118654752);
+    double a0 = 1.0 + alpha;
+    s.b0 = ((1.0 + cw) * 0.5) / a0;
+    s.b1 = -(1.0 + cw) / a0;
+    s.b2 = s.b0;
+    s.a1 = (-2.0 * cw) / a0;
+    s.a2 = (1.0 - alpha) / a0;
+    s.z[0][0] = s.z[0][1] = s.z[1][0] = s.z[1][1] = 0.0;
+    s.freq = freq;
+}
+
+void CALLBACK DSP_MonoBass(HDSP handle, DWORD channel, void* buffer, DWORD length, void* user)
+{
+    BASS_CHANNELINFO ci = {};
+    if (!BASS_ChannelGetInfo(channel, &ci)) return;
+    int nch = (int)ci.chans;
+    if (nch < 2 || ci.freq == 0) return;          // mono: nothing to fold
+    MonoBassState& s = s_monoBass;
+    if (s.freq != ci.freq) MonoBassCoeffs(s, ci.freq);
+    const double b0 = s.b0, b1 = s.b1, b2 = s.b2, a1 = s.a1, a2 = s.a2;
+    double z00 = s.z[0][0], z01 = s.z[0][1], z10 = s.z[1][0], z11 = s.z[1][1];
+    // Tiny DC offset on the filter input keeps the recursive state out of the
+    // denormal range during silence; the high-pass removes it from the output.
+    const double ANTI_DENORMAL = 1e-18;
+    float* buf = (float*)buffer;
+    DWORD frames = length / (sizeof(float) * (DWORD)nch);
+    for (DWORD f = 0; f < frames; f++) {
+        float* p = buf + (size_t)f * nch;
+        double l = p[0], r = p[1];
+        double m  = 0.5 * (l + r);
+        double sd = 0.5 * (l - r) + ANTI_DENORMAL;
+        // section 1
+        double y1 = b0 * sd + z00;
+        z00 = b1 * sd - a1 * y1 + z01;
+        z01 = b2 * sd - a2 * y1;
+        // section 2
+        double y2 = b0 * y1 + z10;
+        z10 = b1 * y1 - a1 * y2 + z11;
+        z11 = b2 * y1 - a2 * y2;
+        p[0] = (float)(m + y2);
+        p[1] = (float)(m - y2);
+    }
+    s.z[0][0] = z00; s.z[0][1] = z01; s.z[1][0] = z10; s.z[1][1] = z11;
 }
 
 // DSP: Bass boost with soft clip limiter
@@ -1189,6 +1696,191 @@ void CALLBACK DSP_BassBoost(HDSP handle, DWORD channel, void* buffer, DWORD leng
         // Extra channels (surround) get limiter gain only
         for (int c = 2; c < nch; c++) buf[i + c] *= s_limGain;
     }
+}
+
+// ============================================================
+//  DSP: MaxxBass — psychoacoustic sub synthesizer
+// ============================================================
+// Clean-room design informed by the reverse-engineered Waves MaxxBass
+// package and classic subharmonic synthesizers (dbx 120A):
+//   * the "bass zone" (kick / bass fundamentals, ~45-115 Hz) is isolated
+//     with a band-pass. Hi-hats and other HF content are attenuated by
+//     >80 dB there, so they can never open the generator's gate — the sub
+//     only appears when something is actually happening at the bottom.
+//   * the bass zone's frequency is HALVED by a zero-crossing flip-flop
+//     (phase-locked to the source) — the "created sub".
+//   * the divided signal is cleaned by a 4-pole low-pass into a deep,
+//     near-sine tone and shaped by the bass envelope (smooth attack /
+//     natural release tail), so the sub follows the music's dynamics.
+//   * an adaptive "already-has-sub" detector (steep 35 Hz low-pass on the
+//     input) ducks the generated sub when the track already carries sub
+//     energy (only a slight addition is mixed in) and lets it through
+//     fully when there is none (then the sub is created).
+//   * output = original audio + generated sub (the source is never
+//     filtered or destroyed), followed by the same soft-clip style
+//     limiter as the classic BassBoost.
+struct MxBState {
+    float bpLp1, bpLp2;            // bass-zone band-pass: 2x 1-pole LP @115 Hz
+    float bpHp1, bpHp2;            // bass-zone band-pass: 2x 1-pole HP @42 Hz
+    float bpHpPrev1, bpHpPrev2;    // (2-pole HP keeps existing sub out of the
+                                    //  bass zone so it cannot drive the generator)
+    float subLp[4];                // existing-sub detector: 4x 1-pole LP @35 Hz
+    float bassEnv;                 // bass zone envelope (fast attack)
+    float genEnv;                  // shaped envelope driving the generated sub
+    float subEnv;                  // existing-sub envelope (slow, steady)
+    float ffPrev;                  // previous bass-zone sample (zero-crossing detect)
+    int   ff;                      // flip-flop divider state (frequency / 2)
+    float out1, out2, out3, out4;   // generated-sub clean-up: 4x 1-pole LP @70 Hz
+    float dcX, dcY;                // DC blocker / excursion guard @25 Hz on the sub
+    float lim = 1.0f;              // output limiter envelope (stereo-linked, lives in ch0)
+};
+static MxBState g_mxb[2];   // per channel (L, R)
+
+static void MxReset(MxBState& s)
+{
+    s.bpLp1 = s.bpLp2 = 0;
+    s.bpHp1 = s.bpHp2 = s.bpHpPrev1 = s.bpHpPrev2 = 0;
+    s.subLp[0] = s.subLp[1] = s.subLp[2] = s.subLp[3] = 0;
+    s.bassEnv = s.genEnv = s.subEnv = 0;
+    s.ffPrev = 0; s.ff = 0;
+    s.out1 = s.out2 = s.out3 = s.out4 = 0;
+    s.dcX = s.dcY = 0;
+    s.lim = 1.0f;
+}
+
+void CALLBACK DSP_MaxxBass(HDSP handle, DWORD channel, void* buffer, DWORD length, void* user)
+{
+    float* buf = (float*)buffer;
+    DWORD floats = length / sizeof(float);
+    BASS_CHANNELINFO ci = {}; BASS_ChannelGetInfo(channel, &ci);
+    float sr = ci.freq > 0 ? (float)ci.freq : 44100.0f;
+    int   nch = ci.chans > 0 ? ci.chans : 2;
+
+    // ── Time constants (recomputed per block; cheap and SR-independent) ──
+    const float bpLpA  = expf(-6.28318f * 115.0f / sr);  // bass-zone LP
+    const float bpHpA  = expf(-6.28318f *  42.0f / sr);  // bass-zone HP
+    const float subLpA = expf(-6.28318f *  35.0f / sr);  // existing-sub detector LP
+    const float glpA   = expf(-6.28318f *  70.0f / sr);  // generated-sub clean-up LP
+    const float dcA    = expf(-6.28318f *  25.0f / sr);  // DC blocker on the sub
+    const float attBass = 1.0f - expf(-1.0f / (sr * 0.008f));
+    const float relBass = 1.0f - expf(-1.0f / (sr * 0.130f));
+    const float attGen  = 1.0f - expf(-1.0f / (sr * 0.015f));
+    const float relGen  = 1.0f - expf(-1.0f / (sr * 0.250f));
+    const float attSub  = 1.0f - expf(-1.0f / (sr * 0.030f));
+    const float relSub  = 1.0f - expf(-1.0f / (sr * 0.300f));
+
+    const float amount = g_mxbAmount / 100.0f * 1.15f;
+    // Soft gate threshold on the bass envelope (~-50 dB): silence / hiss /
+    // residual HF never opens the generator.
+    const float gateThr2 = 0.0032f * 0.0032f;
+    // Adaptive ducking: the sub detector leaks a little of the bass zone
+    // itself (~12%); the excess above that, relative to the bass level,
+    // says how much real sub the track already carries. duck = 1 when there
+    // is none (create it), down to duckFloor when there is plenty (only a
+    // slight, clean addition is mixed in).
+    const float duckLeak  = 0.12f;
+    const float duckK     = 8.0f;
+    const float duckFloor = 0.15f;
+
+    // Limiter (same character as the classic BassBoost)
+    const float limAttack = 0.001f;
+    const float limRelease = 0.00001f;
+    const float limThresh = 0.95f;
+
+    MxBState& stL = g_mxb[0];
+    MxBState& stR = g_mxb[1];
+
+    for (DWORD i = 0; i + (DWORD)nch <= floats; i += nch) {
+        float outL = 0, outR = 0;
+        for (int c = 0; c < 2; c++) {
+            if (c >= nch) break;
+            MxBState& s = (c == 0) ? stL : stR;
+            float in = buf[i + c];
+
+            // 1. Bass-zone band-pass (LP twice, then HP twice)
+            s.bpLp1 = bpLpA * s.bpLp1 + (1.0f - bpLpA) * in;
+            s.bpLp2 = bpLpA * s.bpLp2 + (1.0f - bpLpA) * s.bpLp1;
+            s.bpHp1 = bpHpA * (s.bpHp1 + s.bpLp2 - s.bpHpPrev1);
+            s.bpHpPrev1 = s.bpLp2;
+            s.bpHp2 = bpHpA * (s.bpHp2 + s.bpHp1 - s.bpHpPrev2);
+            s.bpHpPrev2 = s.bpHp1;
+            float bp = s.bpHp2;
+
+            // 2. Bass envelope (gates the generator)
+            float a = fabsf(bp);
+            if (a > s.bassEnv) s.bassEnv += (a - s.bassEnv) * attBass;
+            else               s.bassEnv += (a - s.bassEnv) * relBass;
+
+            // 3. Flip-flop frequency divider: toggle on upward zero crossings
+            //    of the bass zone -> square wave at half its frequency.
+            if (s.ffPrev <= 0.0f && bp > 0.0f) s.ff = !s.ff;
+            s.ffPrev = bp;
+            float sq = s.ff ? 1.0f : -1.0f;
+
+            // 4. Shaped envelope for the generated sub (a touch slower than
+            //    the gate envelope: smooth entry, nice deep release tail)
+            if (s.bassEnv > s.genEnv) s.genEnv += (s.bassEnv - s.genEnv) * attGen;
+            else                      s.genEnv += (s.bassEnv - s.genEnv) * relGen;
+            float g = sq * s.genEnv;
+
+            // 5. Clean-up: 4-pole LP turns the square into a deep, clean sub
+            //    (keeps content below ~70 Hz; deeper subs pass untouched)
+            s.out1 = glpA * s.out1 + (1.0f - glpA) * g;
+            s.out2 = glpA * s.out2 + (1.0f - glpA) * s.out1;
+            s.out3 = glpA * s.out3 + (1.0f - glpA) * s.out2;
+            s.out4 = glpA * s.out4 + (1.0f - glpA) * s.out3;
+
+            // 6. DC blocker / small-speaker excursion guard (~25 Hz)
+            float dc = dcA * (s.dcY + s.out4 - s.dcX);
+            s.dcX = s.out4; s.dcY = dc;
+            float gen = dc;
+
+            // 7. Existing-sub detector on the ORIGINAL input (steep 35 Hz LP):
+            //    measures how much real sub the track already has.
+            float sl = in;
+            for (int k = 0; k < 4; k++) { s.subLp[k] = subLpA * s.subLp[k] + (1.0f - subLpA) * sl; sl = s.subLp[k]; }
+            float sa = fabsf(sl);
+            if (sa > s.subEnv) s.subEnv += (sa - s.subEnv) * attSub;
+            else               s.subEnv += (sa - s.subEnv) * relSub;
+
+            // 8. Soft gate + adaptive duck. Excess sub energy above the
+            //    bass-zone leak, relative to the bass level, decides how
+            //    hard the generated sub is turned down.
+            float e2 = s.genEnv * s.genEnv;
+            float gate = e2 / (e2 + gateThr2);
+            float excess = s.subEnv - duckLeak * s.bassEnv;
+            if (excess < 0.0f) excess = 0.0f;
+            float frac = excess / (s.bassEnv + 1e-9f);
+            float duck = 1.0f / (1.0f + duckK * frac * frac);
+            if (duck < duckFloor) duck = duckFloor;
+
+            float out = in + gen * amount * gate * duck;
+            if (c == 0) outL = out; else outR = out;
+        }
+
+        // 9. Stereo-linked soft-clip limiter (classic BassBoost style)
+        float peak = max(fabsf(outL), (nch >= 2) ? fabsf(outR) : 0.0f);
+        if (peak * stL.lim > limThresh && peak > 0.0f) {
+            float targetGain = limThresh / peak;
+            stL.lim += (targetGain - stL.lim) * limAttack;
+            if (stL.lim > targetGain) stL.lim = targetGain;
+        } else {
+            stL.lim += (1.0f - stL.lim) * limRelease;
+            if (stL.lim > 1.0f) stL.lim = 1.0f;
+        }
+        buf[i] = outL * stL.lim;
+        if (nch >= 2) buf[i + 1] = outR * stL.lim;
+        // Extra channels (surround) get limiter gain only
+        for (int c = 2; c < nch; c++) buf[i + c] *= stL.lim;
+    }
+}
+
+// DSP: MaxxBoost (g_bbMode 2) - MaxxBass, then Classic Bass Boost on its output.
+// One DSP so the stage order is fixed, not left to BASS's order for equal priorities.
+void CALLBACK DSP_MaxxBoost(HDSP handle, DWORD channel, void* buffer, DWORD length, void* user)
+{
+    DSP_MaxxBass(handle, channel, buffer, length, user);
+    DSP_BassBoost(handle, channel, buffer, length, user);
 }
 
 // DSP: output processor for the Loud button — FabFilter Pro-L style:
@@ -1544,7 +2236,7 @@ void CALLBACK DSP_Record(HDSP handle, DWORD channel, void* buffer, DWORD length,
     int nch = ci.chans > 0 ? ci.chans : 2;
     DWORD frames = floats / nch;
 
-    if (g_recFormat == 1 && g_recWavFile) {
+    if (g_recWavFile) {
         // WAV: write 16-bit PCM directly
         for (DWORD i = 0; i < floats; i++) {
             float s = buf[i];
@@ -1552,7 +2244,7 @@ void CALLBACK DSP_Record(HDSP handle, DWORD channel, void* buffer, DWORD length,
             short sample = (short)(s * 32767.0f);
             fwrite(&sample, 2, 1, g_recWavFile);
         }
-        g_recWavDataBytes += floats * 2;
+        g_recWavDataBytes += (ULONGLONG)floats * 2;
         g_recBytesIn += (ULONGLONG)frames * nch * 2;
     } else if (g_recEncoder) {
         // FLAC
@@ -1572,6 +2264,7 @@ void CALLBACK DSP_Record(HDSP handle, DWORD channel, void* buffer, DWORD length,
     }
 }
 
+static int g_recChans = 0, g_recFreq = 0;   // format the recording was started with (see ApplyDSP)
 static void StartRecording()
 {
     if (g_recording || !currentStream) return;
@@ -1587,7 +2280,7 @@ static void StartRecording()
     }
     // Sanitize
     for (wchar_t* p = nameBase; *p; p++)
-        if (*p==L'\\'||*p==L'/'||*p==L':'||*p==L'*'||*p==L'?'||*p==L'"'||*p==L'<'||*p==L'>'||*p==L'|') *p=L'_';
+        if (*p < 32 || *p==L'\\'||*p==L'/'||*p==L':'||*p==L'*'||*p==L'?'||*p==L'"'||*p==L'<'||*p==L'>'||*p==L'|') *p=L'_';
 
     const wchar_t* recExt = (g_recFormat == 1) ? L"wav" : L"flac";
     wchar_t fileName[MAX_PATH];
@@ -1615,6 +2308,7 @@ static void StartRecording()
     BASS_ChannelGetInfo(currentStream, &ci);
     int nch = ci.chans > 0 ? ci.chans : 2;
     int sr = ci.freq > 0 ? ci.freq : 44100;
+    g_recChans = nch; g_recFreq = sr;
 
     if (g_recFormat == 1) {
         // WAV recording: write header, fill data size on stop
@@ -1698,9 +2392,10 @@ static void StopRecording()
     }
     if (g_recWavFile) {
         // Fix RIFF and data chunk sizes in WAV header
-        DWORD riffSize = 36 + g_recWavDataBytes;
+        DWORD dataSize = (g_recWavDataBytes > 0xFFFFFFFFull - 36) ? 0xFFFFFFFF : (DWORD)g_recWavDataBytes;
+        DWORD riffSize = (dataSize == 0xFFFFFFFF) ? 0xFFFFFFFF : 36 + dataSize;
         fseek(g_recWavFile, 4, SEEK_SET);  fwrite(&riffSize, 4, 1, g_recWavFile);
-        fseek(g_recWavFile, 40, SEEK_SET); fwrite(&g_recWavDataBytes, 4, 1, g_recWavFile);
+        fseek(g_recWavFile, 40, SEEK_SET); fwrite(&dataSize, 4, 1, g_recWavFile);
         fclose(g_recWavFile);
         g_recWavFile = NULL;
         g_recWavDataBytes = 0;
@@ -1740,6 +2435,45 @@ static void GetIniPath()
     }
     wcscpy_s(g_iniPath, dir);
     wcscat_s(g_iniPath, L"BillyPro.ini");
+
+    // The profile API writes Unicode only into a file that already starts with a
+    // UTF-16LE BOM; otherwise every string goes through the ANSI code page and paths
+    // with other characters are stored as '?'. Create the file with a BOM, or convert
+    // an existing ANSI file once. Never overwrite a file that could not be read.
+    HANDLE h = CreateFileW(g_iniPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) return;
+        HANDLE hw = CreateFileW(g_iniPath, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hw != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hw, "\xFF\xFE", 2, &wr, NULL); CloseHandle(hw); }
+        return;
+    }
+    LARGE_INTEGER sz = {};
+    bool ok = GetFileSizeEx(h, &sz) != 0 && sz.QuadPart < 16 * 1024 * 1024;
+    std::string raw;
+    if (ok && sz.QuadPart > 0) {
+        raw.resize((size_t)sz.QuadPart);
+        DWORD got = 0;
+        ok = ReadFile(h, &raw[0], (DWORD)raw.size(), &got, NULL) && got == (DWORD)raw.size();
+    }
+    CloseHandle(h);
+    if (!ok) return;
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) return;
+    std::wstring wtxt;
+    if (!raw.empty()) {
+        int n = MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), NULL, 0);
+        if (n <= 0) return;
+        wtxt.resize(n);
+        MultiByteToWideChar(CP_ACP, 0, raw.data(), (int)raw.size(), &wtxt[0], n);
+    }
+    wchar_t tmp[MAX_PATH];
+    if (_snwprintf_s(tmp, _countof(tmp), _TRUNCATE, L"%s.tmp", g_iniPath) < 0) return;
+    HANDLE ht = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (ht == INVALID_HANDLE_VALUE) return;
+    DWORD bytes = (DWORD)(wtxt.size() * sizeof(wchar_t)), wr1 = 0, wr2 = 0;
+    bool wok = WriteFile(ht, "\xFF\xFE", 2, &wr1, NULL) && wr1 == 2 &&
+               (bytes == 0 || (WriteFile(ht, wtxt.data(), bytes, &wr2, NULL) && wr2 == bytes));
+    CloseHandle(ht);
+    if (!wok || !MoveFileExW(tmp, g_iniPath, MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp);
 }
 
 // ============================================================
@@ -1844,6 +2578,8 @@ static void RefreshListboxStars()
     // Browser mode: rebuild from browser items
     if (g_browserActive) {
         int sel = (int)SendMessage(hListBox, LB_GETCURSEL, 0, 0);
+        // LB_RESETCONTENT resets the scroll position: keep it across the rebuild
+        int top = (int)SendMessage(hListBox, LB_GETTOPINDEX, 0, 0);
         SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
         for (int i = 0; i < (int)g_browserItems.size(); i++) {
             auto& bi = g_browserItems[i];
@@ -1856,6 +2592,7 @@ static void RefreshListboxStars()
         }
         if (sel >= 0 && sel < (int)g_browserItems.size())
             SendMessage(hListBox, LB_SETCURSEL, sel, 0);
+        SendMessage(hListBox, LB_SETTOPINDEX, top, 0);
         SendMessage(hListBox, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(hListBox, NULL, FALSE);
         return;
@@ -1867,6 +2604,7 @@ static void RefreshListboxStars()
     std::vector<bool> selState(count);
     for (int i = 0; i < count; i++)
         selState[i] = (SendMessage(hListBox, LB_GETSEL, i, 0) > 0);
+    int top = (int)SendMessage(hListBox, LB_GETTOPINDEX, 0, 0);
 
     SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
     for (int i = 0; i < (int)g_playlist.size(); i++) {
@@ -1881,6 +2619,8 @@ static void RefreshListboxStars()
         if (selState[i]) SendMessage(hListBox, LB_SETSEL, TRUE, i);
     if (sel >= 0 && sel < (int)g_playlist.size())
         SendMessage(hListBox, LB_SETCURSEL, sel, 0);
+    // after the selection restore, which scrolls the last selected row into view
+    SendMessage(hListBox, LB_SETTOPINDEX, top, 0);
     SendMessage(hListBox, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(hListBox, NULL, FALSE);
     if (g_columnView) SyncColumnView();
@@ -1978,7 +2718,8 @@ static void ScanPlaylists()
         size_t dot = pl.name.rfind(L'.');
         if (dot != std::wstring::npos) pl.name = pl.name.substr(0, dot);
         wchar_t full[MAX_PATH];
-        swprintf_s(full, L"%s\\%s", g_plDir, fd.cFileName);
+        // A path too long for MAX_PATH is skipped (plain swprintf_s would abort the process)
+        if (_snwprintf_s(full, _countof(full), _TRUNCATE, L"%s\\%s", g_plDir, fd.cFileName) < 0) continue;
         pl.filePath = full;
         g_bppPlaylists.push_back(pl);
     } while (FindNextFileW(hf, &fd));
@@ -2000,8 +2741,9 @@ static void LoadBppPlaylist(const wchar_t* path)
     fclose(f);
     if (paths.empty()) return;
 
-    // Load into playlist
-    g_playlist.clear();
+    // Load into playlist. ClearPlaylist (not just g_playlist.clear()) also leaves any
+    // library view and drops the old list's sort snapshot and shuffle order.
+    ClearPlaylist();
     for (auto& p : paths) {
         Track t;
         wcsncpy_s(t.path, _countof(t.path), p.c_str(), _TRUNCATE);
@@ -2009,12 +2751,12 @@ static void LoadBppPlaylist(const wchar_t* path)
         wcsncpy_s(t.display, _countof(t.display), fn ? fn + 1 : t.path, _TRUNCATE);
         g_playlist.push_back(t);
     }
+    RebuildShuffleOrder();
     if (hListBox) {
         SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
-        for (auto& t : g_playlist)
-            SendMessage(hListBox, LB_ADDSTRING, 0, (LPARAM)t.display);
     }
     g_currentIndex = -1;
+    SyncCurrentIndexToPlaying();   // still playing: its row in the new list, or -1
     RefreshListboxStars();
     UpdateStatusBar();
     UpdateWindowTitle();
@@ -2042,83 +2784,414 @@ static void CreateNewPlaylist(const wchar_t* name, const wchar_t* initialTrack)
     ScanPlaylists();
 }
 
-static std::vector<Track> g_libSavedPlaylist;  // saved playlist before favorites/playlist view
-static int g_libSavedIndex = -1;
-static int g_libActivePlaylist = -1;           // -1=none, -2=favorites, 0+=playlist index
+static int g_libActivePlaylist = -1;           // -1=none, -2=favorites, -3=play history, 0+=playlist view (identity: g_libActivePlPath)
+static std::wstring g_libActivePlPath;   // .bpp path of the active playlist view (valid while g_libActivePlaylist >= 0)
 
-// Leaving a library view by loading something else — clear the view state
-// so the Library menu checkmark doesn't stay on stale entries.
+// ============================================================
+//  View stack
+//  Favorites, a saved .bpp playlist, Play History and the media browser are
+//  views layered on top of the real playlist. Opening a view pushes a frame
+//  holding what was showing; leaving it pops that frame and shows it again.
+//  The playing track has its own record (g_nowPlaying), independent of the
+//  list on screen. RULE: while the record is valid, g_currentIndex is the
+//  playing track's row in g_playlist or -1, never another row.
+//  UI thread only. Depends on the rest of the program only through globals
+//  and functions declared above it (plus the three forward declarations below).
+// ============================================================
+struct NowPlaying { Track t; bool valid; };
+static NowPlaying g_nowPlaying = {};   // what is playing: set where playback starts, cleared by StopAudio
+static const wchar_t* SsNowPlayingPath() { return g_nowPlaying.valid ? g_nowPlaying.t.path : nullptr; }   // Smart shuffle
+
+enum ViewKind { VIEW_BASE, VIEW_FAVORITES, VIEW_HISTORY, VIEW_BPP, VIEW_BROWSER };
+
+// What was showing when another view was opened on top of it. VIEW_BASE and
+// VIEW_BROWSER keep their data; Favorites / History / .bpp keep only their
+// identity and are regenerated from their source when shown again (a stale
+// copy of Favorites could otherwise be written back to favorites.bpp).
+struct ViewFrame {
+    ViewKind kind = VIEW_BASE;
+    std::wstring bppPath;            // VIEW_BPP: the playlist file
+    int topIndex = 0;                // list box scroll position
+    int currentIndex = -1;           // cursor (VIEW_BASE / VIEW_BROWSER)
+    // VIEW_BASE / VIEW_BROWSER only
+    std::vector<Track> playlist;     // the list (the hidden play queue for the browser)
+    std::vector<Track> unsorted;     // column-sort snapshot (g_unsortedPlaylist)
+    int  sortCol = -1;
+    bool sortAsc = true;
+    std::wstring playlistRoot;
+    bool setsReturnActive = false;
+    std::wstring setsReturnPath;
+    bool mediaActive = false, browserActive = false, browserReturn = false;
+    std::wstring browserPath, browserReturnPath;
+    std::wstring browserEntryPath;   // folder "Open File Location in Billy" opened (Back there leaves the browser)
+    int histBase = 0;                // VIEW_HISTORY: history entries the view was built from (scroll offset on return)
+};
+static std::vector<ViewFrame> g_viewStack;   // [0] = the real playlist, back() = the view under the live one
+static std::wstring g_browserEntryPath;      // live browser: folder it was opened at by "Open File Location in Billy" ("" = none)
+
+static void LibShowTracks(const std::vector<std::wstring>& paths);   // Library section below
+static bool PlayHistBuildView(bool reload);                           // Play History section below
+static const wchar_t* PlayHistRowName(int viewRow, const wchar_t* path);   // Play History section below
+static void PlayHistPlainRows();                                      // Play History section below
+static int  PlayHistViewBase();                                       // Play History section below
+static bool PlayHistAvailable();                                      // Play History section below
+
+// dir is a media root or a folder inside one (the browser's Back leaves a
+// browser opened outside them instead of climbing further away)
+static bool IsInMediaRoots(const wchar_t* dir)
+{
+    for (auto& f : g_mediaFolders) {
+        size_t n = f.size();
+        if (n == 0 || _wcsnicmp(dir, f.c_str(), n) != 0) continue;
+        if (dir[n] == L'\0' || dir[n] == L'\\' || f[n - 1] == L'\\') return true;
+    }
+    return false;
+}
+
+// Plain name of a row: without the radio "▶ " prefix, and for a Play History
+// row (viewRow = its row in the view) the history's own name instead of the
+// "name    [date  ·  at m:ss]" text
+static void NowPlayingPlainName(const Track& row, int viewRow, wchar_t* out, size_t n)
+{
+    const wchar_t* d = row.display;
+    if (d[0] == L'▶' && d[1] == L' ') d += 2;
+    if (g_libActivePlaylist == -3) {
+        const wchar_t* h = PlayHistRowName(viewRow, row.path);
+        if (h && h[0]) d = h;
+    }
+    wcsncpy_s(out, n, d, _TRUNCATE);
+}
+
+static void NowPlayingSet(const wchar_t* path, const wchar_t* plainName)
+{
+    wcsncpy_s(g_nowPlaying.t.path, path, _TRUNCATE);
+    wcsncpy_s(g_nowPlaying.t.display, (plainName && plainName[0]) ? plainName : Filename(path), _TRUNCATE);
+    g_nowPlaying.valid = true;
+}
+
+// Playback of g_playlist[row] starts
+static void NowPlayingSetFromRow(int row)
+{
+    if (row < 0 || row >= (int)g_playlist.size()) { g_nowPlaying.valid = false; return; }
+    wchar_t name[MAX_PATH];
+    NowPlayingPlainName(g_playlist[row], row, name, _countof(name));
+    NowPlayingSet(g_playlist[row].path, name);
+}
+
+// Row of the playing track in g_playlist (the current row if it already
+// matches, else the first match), -1 if it isn't there or nothing plays
+static int FindPlayingRow()
+{
+    if (!g_nowPlaying.valid) return -1;
+    const wchar_t* p = g_nowPlaying.t.path;
+    if (g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size() &&
+        _wcsicmp(g_playlist[g_currentIndex].path, p) == 0)
+        return g_currentIndex;
+    for (int i = 0; i < (int)g_playlist.size(); i++)
+        if (_wcsicmp(g_playlist[i].path, p) == 0) return i;
+    return -1;
+}
+
+// Re-establish the RULE after g_playlist changed. Returns true if something plays
+// (g_currentIndex was updated); false leaves the cursor alone.
+static bool SyncCurrentIndexToPlaying()
+{
+    if (!g_nowPlaying.valid) return false;
+    g_currentIndex = FindPlayingRow();
+    return true;
+}
+
+// Which view is on screen
+static ViewKind LiveViewKind()
+{
+    if (g_libActivePlaylist == -2) return VIEW_FAVORITES;
+    if (g_libActivePlaylist == -3) return VIEW_HISTORY;
+    if (g_libActivePlaylist >= 0)  return VIEW_BPP;
+    if (g_mediaActive || g_browserActive || g_browserReturn) return VIEW_BROWSER;
+    return VIEW_BASE;
+}
+
+static void ViewUpdateMenuCheck()
+{
+    HMENU hm = g_hwnd ? GetMenu(g_hwnd) : NULL;
+    if (!hm) return;
+    CheckMenuItem(hm, IDM_LIB_FAVORITES, MF_BYCOMMAND | (g_libActivePlaylist == -2 ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hm, IDM_FILE_PLAYHISTORY, MF_BYCOMMAND | (g_libActivePlaylist == -3 ? MF_CHECKED : MF_UNCHECKED));
+}
+
+// Leaving every view by loading something else (ClearPlaylist): forget the
+// views and everything saved behind them, and the Library menu checkmark.
 static void LibResetViewState()
 {
+    const bool hadStack = !g_viewStack.empty();
     g_favActive = false;
     g_libActivePlaylist = -1;
-    g_libSavedPlaylist.clear();
-    g_libSavedIndex = -1;
+    g_libActivePlPath.clear();
+    g_viewStack.clear();
+    ViewUpdateMenuCheck();
+    if (hadStack && g_hwnd) LayoutControls(g_hwnd);   // Back button
 }
 
-// Restore the original playlist from before any library view was activated
-static void LibRestorePlaylist()
+// Every view global back to "no view"; the caller then sets up the next one
+static void ViewResetToPlain()
 {
-    if (g_libActivePlaylist == -1) return; // nothing to restore
-    // Whatever is playing right now must stay visible after the switch —
-    // capture it BEFORE swapping the playlist out. (The user may have started
-    // a favorite or a Ctrl+N stream while the library view was open; the
-    // saved playlist knows nothing about it.)
-    Track nowPlaying = {};
-    bool havePlaying = false;
-    if (currentStream && g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size()) {
-        nowPlaying = g_playlist[g_currentIndex];
-        havePlaying = true;
-    }
     g_favActive = false;
     g_libActivePlaylist = -1;
-    g_playlist = g_libSavedPlaylist;
-    g_libSavedPlaylist.clear();
-    g_currentIndex = g_libSavedIndex;
-    if (havePlaying) {
-        // Find the playing track in the restored playlist; if it isn't there,
-        // append it so the view is never "empty while something plays".
-        g_currentIndex = -1;
-        for (int i = 0; i < (int)g_playlist.size(); i++)
-            if (_wcsicmp(g_playlist[i].path, nowPlaying.path) == 0) { g_currentIndex = i; break; }
-        if (g_currentIndex < 0) {
-            g_playlist.push_back(nowPlaying);
+    g_libActivePlPath.clear();
+    g_mediaActive = g_browserActive = g_browserReturn = false;
+    g_browserItems.clear();
+    g_browserReturnPath[0] = L'\0';
+    g_browserEntryPath.clear();
+    g_setsReturnActive = false;
+    g_playlistRoot[0] = L'\0';
+    ResetSortState();
+    g_undoRemove.clear();   // removed tracks belong to the list we leave
+    ViewUpdateMenuCheck();
+}
+
+// Read a .bpp playlist (one path per line); false if missing or empty
+static bool ViewReadBpp(const std::wstring& path, std::vector<std::wstring>& paths)
+{
+    paths.clear();
+    FILE* f = _wfopen(path.c_str(), L"r,ccs=UTF-8");
+    if (!f) return false;
+    wchar_t line[2048];
+    while (fgetws(line, _countof(line), f)) {
+        size_t len = wcslen(line);
+        while (len > 0 && (line[len-1] == L'\n' || line[len-1] == L'\r')) line[--len] = 0;
+        if (len > 0) paths.push_back(line);
+    }
+    fclose(f);
+    return !paths.empty();
+}
+
+// Can this stacked frame still be shown? (generated views need their source)
+static bool ViewFrameShowable(const ViewFrame& f)
+{
+    std::vector<std::wstring> paths;
+    if (f.kind == VIEW_FAVORITES) return !g_favorites.empty();
+    if (f.kind == VIEW_BPP)       return ViewReadBpp(f.bppPath, paths);
+    if (f.kind == VIEW_HISTORY)   return PlayHistAvailable();
+    return true;
+}
+
+static int ViewFindInStack(ViewKind kind, const wchar_t* bppPath)
+{
+    for (int i = (int)g_viewStack.size() - 1; i >= 0; i--)
+        if (g_viewStack[i].kind == kind &&
+            (kind != VIEW_BPP || _wcsicmp(g_viewStack[i].bppPath.c_str(), bppPath ? bppPath : L"") == 0))
+            return i;
+    return -1;
+}
+
+// Remember the live view on the stack and put every view global into the plain
+// state. moveList: the caller rebuilds g_playlist at once, so the frame may take
+// the list instead of copying it. Opening the media browser passes false: the
+// list stays in g_playlist as the hidden play queue (Next / Prev keep working).
+static void ViewPush(bool moveList)
+{
+    ViewFrame f;
+    f.kind = LiveViewKind();
+    f.topIndex = hListBox ? (int)SendMessage(hListBox, LB_GETTOPINDEX, 0, 0) : 0;
+    f.currentIndex = g_currentIndex;
+    if (f.kind == VIEW_BPP) f.bppPath = g_libActivePlPath;
+    if (f.kind == VIEW_BASE || f.kind == VIEW_BROWSER) {
+        if (moveList) f.playlist = std::move(g_playlist);
+        else          f.playlist = g_playlist;
+        f.unsorted = std::move(g_unsortedPlaylist);
+        f.sortCol = g_sortCol; f.sortAsc = g_sortAsc;
+        f.playlistRoot = g_playlistRoot;
+        f.setsReturnActive = g_setsReturnActive; f.setsReturnPath = g_setsReturnPath;
+        f.mediaActive = g_mediaActive; f.browserActive = g_browserActive; f.browserReturn = g_browserReturn;
+        f.browserPath = g_browserPath; f.browserReturnPath = g_browserReturnPath;
+        f.browserEntryPath = g_browserEntryPath;
+    } else if (f.kind == VIEW_HISTORY) {
+        f.histBase = PlayHistViewBase();
+        // History rows stay as the hidden queue (browser): drop their
+        // "[date · at m:ss]" decoration so names recorded / shown from that
+        // queue are plain (one pass over the rows, not a history search per row)
+        if (!moveList) PlayHistPlainRows();
+    }
+    g_viewStack.push_back(std::move(f));
+    ViewResetToPlain();
+    if (moveList) {
+        g_playlist.clear(); g_shuffleOrder.clear(); g_currentIndex = -1;
+        if (hListBox) SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
+    }
+}
+
+// Common tail of every view switch (a frame shown again or a new view opened):
+// point g_currentIndex at the playing track, keep the real playlist non-empty
+// while something plays, rebuild the list box, restore the scroll position and
+// refresh everything that depends on the live view.
+// savedTop < 0: no saved scroll position (a newly opened view).
+static void ViewShowDone(int savedTop, int cursor)
+{
+    const ViewKind kind = LiveViewKind();
+    const int n = (int)g_playlist.size();
+    if (g_nowPlaying.valid) {
+        g_currentIndex = (cursor >= 0 && cursor < n) ? cursor : -1;   // preferred among duplicates
+        SyncCurrentIndexToPlaying();
+        if (g_currentIndex < 0 && kind == VIEW_BASE) {
+            // Never "empty while something plays": the real playlist gets the playing track
+            g_playlist.push_back(g_nowPlaying.t);
+            if (!g_unsortedPlaylist.empty()) g_unsortedPlaylist.push_back(g_nowPlaying.t);   // keep the sort snapshot in sync (see AddTrack)
             g_currentIndex = (int)g_playlist.size() - 1;
         }
-        RebuildShuffleOrder();
+    } else if (kind == VIEW_BASE || kind == VIEW_BROWSER) {
+        g_currentIndex = (cursor >= 0 && cursor < n) ? cursor : -1;
+    } else {
+        g_currentIndex = -1;
     }
+    RebuildShuffleOrder();   // the old order indexes the list we replaced
     if (hListBox) {
-        SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
-        for (auto& t : g_playlist)
-            SendMessage(hListBox, LB_ADDSTRING, 0, (LPARAM)t.display);
-        if (g_currentIndex >= 0) {
-            SendMessage(hListBox, LB_SETSEL, FALSE, (LPARAM)-1);
-            SendMessage(hListBox, LB_SETSEL, TRUE, g_currentIndex);
-            SendMessage(hListBox, LB_SETCURSEL, g_currentIndex, 0);
-            SendMessage(hListBox, LB_SETTOPINDEX, max(0, g_currentIndex - 3), 0);
+        if (!g_browserActive) {   // (a browser listing was already filled by FillBrowser)
+            SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
+            RefreshListboxStars();
+        }
+        // Row to select: the playing / cursor row. In a folder listing: the playing
+        // file only, looked up by its own path (the hidden queue may not hold it)
+        int row = g_browserActive ? -1 : g_currentIndex;
+        if (g_browserActive && g_nowPlaying.valid)
+            for (int i = 0; i < (int)g_browserItems.size(); i++)
+                if (!g_browserItems[i].isDir && _wcsicmp(g_browserItems[i].path, g_nowPlaying.t.path) == 0) { row = i; break; }
+        if (row >= 0) {
+            if (!g_browserActive) {
+                SendMessage(hListBox, LB_SETSEL, FALSE, (LPARAM)-1);
+                SendMessage(hListBox, LB_SETSEL, TRUE, row);
+            }
+            SendMessage(hListBox, LB_SETCURSEL, row, 0);
+        }
+        // A view shown again keeps its scroll position (the selection above
+        // doesn't move it). Reveal the playing row only in a newly opened view,
+        // or with "Scroll to playing track" on when it is off screen.
+        SendMessage(hListBox, LB_SETTOPINDEX, max(0, savedTop), 0);
+        if (g_nowPlaying.valid && row >= 0 && (savedTop < 0 || g_scrollToPlaying)) {
+            int top = (int)SendMessage(hListBox, LB_GETTOPINDEX, 0, 0);
+            RECT rc = {}; GetClientRect(hListBox, &rc);
+            int ih = (int)SendMessage(hListBox, LB_GETITEMHEIGHT, 0, 0);
+            int vis = (ih > 0) ? max(1, (int)(rc.bottom - rc.top) / ih) : 1;
+            if (savedTop < 0 || row < top || row >= top + vis)
+                SendMessage(hListBox, LB_SETTOPINDEX, max(0, row - 3), 0);
         }
         SetFocus(hListBox);
+        InvalidateRect(hListBox, NULL, FALSE);
     }
-    RefreshListboxStars();
     UpdateStatusBar();
+    if (kind == VIEW_HISTORY && hStatus) SendMessage(hStatus, SB_SETTEXT, 0,
+        (LPARAM)L"Play History  —  double-click or Enter to play (local tracks resume), select Play History again to close");
     UpdateWindowTitle();
-    HMENU hm = GetMenu(g_hwnd);
-    if (hm) CheckMenuItem(hm, IDM_LIB_FAVORITES, MF_BYCOMMAND | MF_UNCHECKED);
+    if (g_hwnd) LayoutControls(g_hwnd);   // Back / media button
+    if (hMediaBtn) InvalidateRect(hMediaBtn, NULL, TRUE);
+    ViewUpdateMenuCheck();
 }
 
-// Save current playlist if not already saved by a library view
-static void LibSaveIfNeeded()
+// Show a frame again. Generated views are rebuilt from their source. Returns
+// false if one can no longer be shown (no favorites left, .bpp missing or
+// empty, no history): the caller must then show the next frame down.
+static bool ViewApplyFrame(ViewFrame& f)
 {
-    if (g_libActivePlaylist == -1) {
-        g_libSavedPlaylist = g_playlist;
-        g_libSavedIndex = g_currentIndex;
+    std::vector<std::wstring> bppPaths;
+    if (f.kind == VIEW_FAVORITES && g_favorites.empty()) return false;
+    if (f.kind == VIEW_BPP && !ViewReadBpp(f.bppPath, bppPaths)) return false;
+    ViewResetToPlain();
+    int savedTop = f.topIndex;
+    if (f.kind == VIEW_HISTORY) {
+        if (!PlayHistBuildView(true)) return false;   // re-reads the history file
+        // Entries played since are new rows at the top: keep the same rows in view
+        savedTop = max(0, savedTop + PlayHistViewBase() - f.histBase);
+    } else if (f.kind == VIEW_FAVORITES) {
+        g_favActive = true;
+        g_libActivePlaylist = -2;
+        LibShowTracks(g_favorites);
+    } else if (f.kind == VIEW_BPP) {
+        // Any index >= 0 marks the view; its identity is the path
+        g_libActivePlaylist = 0;
+        for (int i = 0; i < (int)g_bppPlaylists.size(); i++)
+            if (_wcsicmp(g_bppPlaylists[i].filePath.c_str(), f.bppPath.c_str()) == 0) { g_libActivePlaylist = i; break; }
+        g_libActivePlPath = f.bppPath;
+        LibShowTracks(bppPaths);
+    } else {   // VIEW_BASE / VIEW_BROWSER: exactly what was showing
+        g_playlist = std::move(f.playlist);
+        g_unsortedPlaylist = std::move(f.unsorted);
+        g_sortCol = f.sortCol; g_sortAsc = f.sortAsc;
+        if (hColumnHeader) InvalidateRect(hColumnHeader, NULL, FALSE);
+        wcsncpy_s(g_playlistRoot, f.playlistRoot.c_str(), _TRUNCATE);
+        g_setsReturnActive = f.setsReturnActive; g_setsReturnPath = f.setsReturnPath;
+        g_mediaActive = f.mediaActive; g_browserActive = f.browserActive; g_browserReturn = f.browserReturn;
+        wcsncpy_s(g_browserReturnPath, f.browserReturnPath.c_str(), _TRUNCATE);
+        wcsncpy_s(g_browserPath, f.browserPath.c_str(), _TRUNCATE);
+        g_browserEntryPath = f.browserEntryPath;
+        if (g_browserActive) FillBrowser(f.browserPath.c_str());   // folder listing, rebuilt from disk
+    }
+    ViewShowDone(savedTop, (f.kind == VIEW_BASE || f.kind == VIEW_BROWSER) ? f.currentIndex : -1);
+    return true;
+}
+
+// Leave the live view: show the frame under it (skipping generated views that
+// can no longer be shown, e.g. Favorites after the last favorite was removed)
+static void ViewPopApply()
+{
+    while (!g_viewStack.empty()) {
+        ViewFrame f = std::move(g_viewStack.back());
+        g_viewStack.pop_back();
+        if (ViewApplyFrame(f)) return;
+    }
+    // Nothing saved under a view (every view is opened through ViewPush, so this
+    // should not happen): fall back to the plain, empty real playlist
+    if (LiveViewKind() != VIEW_BASE) {
+        ViewFrame base;
+        ViewApplyFrame(base);
     }
 }
+
+// Return to the frame at stack index i, dropping it and everything above it
+static void ViewUnwindTo(int i)
+{
+    if (i < 0 || i >= (int)g_viewStack.size()) return;
+    g_viewStack.erase(g_viewStack.begin() + i + 1, g_viewStack.end());
+    ViewPopApply();
+}
+
+// Leave every view: show the real playlist (plus the playing track)
+static void ViewReturnToBase()
+{
+    if (!g_viewStack.empty()) ViewUnwindTo(0);
+}
+
+// Opening view `kind`: if it is the live view, toggle it off (pop one level);
+// if it is open underneath, return to it. Returns true when handled that way;
+// false means the caller opens it: ViewPush, build the view, ViewShowDone(-1, -1).
+// A stacked frame that can no longer be shown (favorites emptied, .bpp gone,
+// no history) is dropped on its own and the view is treated as not open, so
+// the caller's normal path runs (e.g. its "No favorites saved yet" message)
+// and the views above it stay.
+static bool ViewToggleOrUnwind(ViewKind kind, const wchar_t* bppPath)
+{
+    if (LiveViewKind() == kind &&
+        (kind != VIEW_BPP || _wcsicmp(g_libActivePlPath.c_str(), bppPath ? bppPath : L"") == 0)) {
+        ViewPopApply();
+        return true;
+    }
+    int i = ViewFindInStack(kind, bppPath);
+    if (i < 0) return false;
+    if (!ViewFrameShowable(g_viewStack[i])) {
+        g_viewStack.erase(g_viewStack.begin() + i);
+        return false;
+    }
+    ViewUnwindTo(i);
+    return true;
+}
+// ============================================================
+//  (end of View stack)
+// ============================================================
 
 // Load paths into the playlist listbox
 static void LibShowTracks(const std::vector<std::wstring>& paths)
 {
+    ResetSortState();   // the sort snapshot belongs to the list we're leaving
     g_playlist.clear();
+    g_undoRemove.clear();   // removed tracks belong to the old list
     for (auto& p : paths) {
         Track t;
         wcsncpy_s(t.path, _countof(t.path), p.c_str(), _TRUNCATE);
@@ -2136,6 +3209,7 @@ static void LibShowTracks(const std::vector<std::wstring>& paths)
         }
         g_playlist.push_back(t);
     }
+    RebuildShuffleOrder();   // the old order indexes the list we just replaced
     if (hListBox) {
         SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
         for (auto& t : g_playlist)
@@ -2144,18 +3218,12 @@ static void LibShowTracks(const std::vector<std::wstring>& paths)
     }
     g_currentIndex = -1;
     g_browserActive = false;
-    // Try to find the currently playing track in this list and select it
-    if (currentStream && g_libSavedIndex >= 0 && g_libSavedIndex < (int)g_libSavedPlaylist.size()) {
-        const wchar_t* playingPath = g_libSavedPlaylist[g_libSavedIndex].path;
-        for (int i = 0; i < (int)g_playlist.size(); i++) {
-            if (_wcsicmp(g_playlist[i].path, playingPath) == 0) {
-                g_currentIndex = i;
-                SendMessage(hListBox, LB_SETSEL, TRUE, i);
-                SendMessage(hListBox, LB_SETCURSEL, i, 0);
-                SendMessage(hListBox, LB_SETTOPINDEX, max(0, i - 3), 0);
-                break;
-            }
-        }
+    // Find the track playing right now (its own record, not a saved list) and select it
+    if (SyncCurrentIndexToPlaying() && g_currentIndex >= 0 && hListBox) {
+        int i = g_currentIndex;
+        SendMessage(hListBox, LB_SETSEL, TRUE, i);
+        SendMessage(hListBox, LB_SETCURSEL, i, 0);
+        SendMessage(hListBox, LB_SETTOPINDEX, max(0, i - 3), 0);
     }
     RefreshListboxStars();
     UpdateStatusBar();
@@ -2169,6 +3237,7 @@ static void LibShowTracks(const std::vector<std::wstring>& paths)
 struct PlayHistItem { std::wstring path, display, when; double pos = 0; };
 static std::vector<PlayHistItem> g_playHistory;
 static bool g_playHistLoaded = false;
+static int g_playHistViewBase = 0;   // g_playHistory.size() when the history view was built
 
 static void PlayHistPath(wchar_t* out, int n)
 {
@@ -2211,10 +3280,24 @@ static void LoadPlayHistoryFile()
 static void SavePlayHistoryFile()
 {
     wchar_t fp[MAX_PATH]; PlayHistPath(fp, MAX_PATH);
-    FILE* f = _wfopen(fp, L"w,ccs=UTF-8");
+    // Runs on every track stop: build the whole file in memory and write it in one
+    // go — same bytes as "w,ccs=UTF-8" (UTF-8 BOM, CRLF), without per-line CRT work.
+    std::wstring w; w.reserve(g_playHistory.size() * 160);
+    wchar_t num[40];
+    for (auto& h : g_playHistory) {
+        w += h.when; w += L'\t'; w += h.path; w += L'\t'; w += h.display; w += L'\t';
+        _snwprintf_s(num, _countof(num), _TRUNCATE, L"%.1f", h.pos);   // _TRUNCATE: a corrupt huge pos must not abort
+        w += num; w += L"\r\n";
+    }
+    std::string u8;
+    if (!w.empty()) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), NULL, 0, NULL, NULL);
+        if (n > 0) { u8.resize(n); WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &u8[0], n, NULL, NULL); }
+    }
+    FILE* f = _wfopen(fp, L"wb");
     if (!f) return;
-    for (auto& h : g_playHistory)
-        fwprintf(f, L"%s\t%s\t%s\t%.1f\n", h.when.c_str(), h.path.c_str(), h.display.c_str(), h.pos);
+    fwrite("\xEF\xBB\xBF", 1, 3, f);
+    if (!u8.empty()) fwrite(u8.data(), 1, u8.size(), f);
     fclose(f);
 }
 
@@ -2231,6 +3314,11 @@ static void RecordPlayHistory(const wchar_t* path, const wchar_t* display)
     PlayHistItem it;
     it.path = path;
     it.display = (display && display[0]) ? display : path;
+    // Played from the Play History view: the row text is decorated with "[date · at pos]",
+    // so keep the name the history already has for this path instead
+    if (g_libActivePlaylist == -3)
+        for (int i = (int)g_playHistory.size() - 1; i >= 0; i--)
+            if (_wcsicmp(g_playHistory[i].path.c_str(), path) == 0) { it.display = g_playHistory[i].display; break; }
     it.when = when;
     g_playHistory.push_back(it);
     wchar_t fp[MAX_PATH]; PlayHistPath(fp, MAX_PATH);
@@ -2252,23 +3340,83 @@ static void UpdatePlayHistoryPos(const wchar_t* path, double pos)
     }
 }
 
-// Toggle the Play History view in the main list (select again to close it)
-static void ShowPlayHistoryView()
+// Name the history has for a path (most recent entry), NULL if none
+static const wchar_t* PlayHistLatestName(const wchar_t* path)
 {
-    if (g_libActivePlaylist == -3) { LibRestorePlaylist(); return; }
-    LoadPlayHistoryFile();
-    if (g_playHistory.empty()) {
-        MessageBox(g_hwnd, L"No play history yet.\n\nTracks, streams and radio stations you play\nare recorded here automatically.",
-            L"Play History", MB_ICONINFORMATION);
-        return;
+    if (!path || !path[0]) return NULL;
+    for (int i = (int)g_playHistory.size() - 1; i >= 0; i--)
+        if (_wcsicmp(g_playHistory[i].path.c_str(), path) == 0) return g_playHistory[i].display.c_str();
+    return NULL;
+}
+
+// History entry row viewRow of the Play History view was built from (rows map
+// 1:1, most recent first, as in PlayHistResumeSeek), -1 when the row no longer
+// maps to it (sorted, dragged, deleted) or the path differs
+static int PlayHistRowEntry(int viewRow, const wchar_t* path)
+{
+    int hi = g_playHistViewBase - 1 - viewRow;
+    if (viewRow < 0 || hi < 0 || hi >= (int)g_playHistory.size() || !path) return -1;
+    return _wcsicmp(g_playHistory[hi].path.c_str(), path) == 0 ? hi : -1;
+}
+
+// Name the history has for row viewRow of the Play History view: its own
+// entry's name (O(1)), else the most recent entry for the path
+static const wchar_t* PlayHistRowName(int viewRow, const wchar_t* path)
+{
+    int hi = PlayHistRowEntry(viewRow, path);
+    if (hi >= 0) return g_playHistory[hi].display.c_str();
+    return PlayHistLatestName(path);
+}
+
+// Replace every row's "name    [date  ·  at m:ss]" text with the history's own
+// name, in one pass: rows that still map 1:1 take their entry's name; any
+// others look it up in a path -> latest name map built once
+static void PlayHistPlainRows()
+{
+    std::map<std::wstring, const std::wstring*> latest;
+    bool built = false;
+    for (int i = 0; i < (int)g_playlist.size(); i++) {
+        Track& t = g_playlist[i];
+        const std::wstring* name = NULL;
+        int hi = PlayHistRowEntry(i, t.path);
+        if (hi >= 0) name = &g_playHistory[hi].display;
+        else {
+            if (!built) {
+                built = true;
+                for (auto& h : g_playHistory) {   // oldest first: later entries win
+                    std::wstring k = h.path;
+                    for (auto& c : k) c = towlower(c);
+                    latest[k] = &h.display;
+                }
+            }
+            std::wstring k = t.path;
+            for (auto& c : k) c = towlower(c);
+            auto it = latest.find(k);
+            if (it != latest.end()) name = it->second;
+        }
+        if (name && !name->empty()) wcsncpy_s(t.display, name->c_str(), _TRUNCATE);
     }
-    LibSaveIfNeeded();
+}
+
+static int  PlayHistViewBase()  { return g_playHistViewBase; }
+static bool PlayHistAvailable() { LoadPlayHistoryFile(); return !g_playHistory.empty(); }
+
+// Fill the list with the Play History view rows and enter the view (the view
+// stack's ViewShowDone finishes the switch). reload: re-read the history file
+// first. Returns false, before changing the list, when there is no history.
+static bool PlayHistBuildView(bool reload)
+{
+    if (reload || !g_playHistLoaded) LoadPlayHistoryFile();
+    if (g_playHistory.empty()) return false;
     g_favActive = false;
     g_libActivePlaylist = -3;
     g_browserActive = false;
     // Most recent first. Local tracks show date/time + last stop position
     // (playing from here resumes at that point); streams show just the time.
+    ResetSortState();   // the sort snapshot belongs to the list we're leaving
     g_playlist.clear();
+    g_undoRemove.clear();   // removed tracks belong to the old list
+    g_playHistViewBase = (int)g_playHistory.size();
     for (int i = (int)g_playHistory.size() - 1; i >= 0; i--) {
         auto& h = g_playHistory[i];
         Track t = {};
@@ -2291,17 +3439,33 @@ static void ShowPlayHistoryView()
         g_playlist.push_back(t);
     }
     g_currentIndex = -1;
+    // Map the playing track (its own record) to its most recent history row so
+    // the playing highlight and "Go to Playing Track" (G) work inside this view too
+    SyncCurrentIndexToPlaying();
     if (hListBox) {
         SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
-        for (auto& t : g_playlist)
-            SendMessage(hListBox, LB_ADDSTRING, 0, (LPARAM)t.display);
         SetFocus(hListBox);
     }
     RebuildShuffleOrder();
     RefreshListboxStars();
     UpdateStatusBar();
-    if (hStatus) SendMessage(hStatus, SB_SETTEXT, 0,
-        (LPARAM)L"Play History  —  double-click or Enter to play (local tracks resume), select Play History again to close");
+    return true;
+}
+
+// Toggle the Play History view in the main list (select again to close it;
+// selected while another view is open on top of it: return to it)
+static void ShowPlayHistoryView()
+{
+    if (ViewToggleOrUnwind(VIEW_HISTORY, L"")) return;
+    LoadPlayHistoryFile();
+    if (g_playHistory.empty()) {
+        MessageBox(g_hwnd, L"No play history yet.\n\nTracks, streams and radio stations you play\nare recorded here automatically.",
+            L"Play History", MB_ICONINFORMATION);
+        return;
+    }
+    ViewPush(true);
+    PlayHistBuildView(false);
+    ViewShowDone(-1, -1);   // also shows the Play History hint in the status bar
 }
 
 // After playing an entry from the Play History view, resume local tracks
@@ -2309,8 +3473,13 @@ static void ShowPlayHistoryView()
 static void PlayHistResumeSeek(int viewIdx)
 {
     if (g_libActivePlaylist != -3) return;
-    int hi = (int)g_playHistory.size() - 1 - viewIdx;
+    if (viewIdx < 0 || viewIdx >= (int)g_playlist.size()) return;
+    // Map against the size the view was built from: playing a row appends a new
+    // entry, and entries are only ever appended, so older indices stay valid
+    int hi = g_playHistViewBase - 1 - viewIdx;
     if (hi < 0 || hi >= (int)g_playHistory.size()) return;
+    // Row was sorted, dragged or deleted: it no longer maps to this entry
+    if (_wcsicmp(g_playHistory[hi].path.c_str(), g_playlist[viewIdx].path) != 0) return;
     double p = g_playHistory[hi].pos;
     if (p > 3.0 && currentStream && g_decStream)
         SeekToSeconds(p);
@@ -2318,11 +3487,9 @@ static void PlayHistResumeSeek(int viewIdx)
 
 static void LoadFavoritesIntoPlaylist()
 {
-    // Toggle OFF if already showing favorites
-    if (g_libActivePlaylist == -2) {
-        LibRestorePlaylist();
-        return;
-    }
+    // Toggle OFF if already showing favorites (back to the view under it), or
+    // return to Favorites if it is open underneath another view
+    if (ViewToggleOrUnwind(VIEW_FAVORITES, L"")) return;
 
     if (g_favorites.empty()) {
         MessageBox(g_hwnd, L"No favorites saved yet.\n\nRight-click a track and select 'Add to Favorites'.",
@@ -2330,44 +3497,31 @@ static void LoadFavoritesIntoPlaylist()
         return;
     }
 
-    LibSaveIfNeeded();
+    ViewPush(true);
     g_favActive = true;
     g_libActivePlaylist = -2;
     LibShowTracks(g_favorites);
-    HMENU hm = GetMenu(g_hwnd);
-    if (hm) CheckMenuItem(hm, IDM_LIB_FAVORITES, MF_BYCOMMAND | MF_CHECKED);
+    ViewShowDone(-1, -1);   // checks the Favorites menu item
 }
 
 static void LoadBppIntoPlaylist(int plIdx)
 {
-    // Toggle OFF if already showing this playlist
-    if (g_libActivePlaylist == plIdx) {
-        LibRestorePlaylist();
-        return;
-    }
-
     if (plIdx < 0 || plIdx >= (int)g_bppPlaylists.size()) return;
+    // Identified by path: the manager can reorder, delete or rescan g_bppPlaylists,
+    // so a remembered index may now name a different playlist
+    const std::wstring plPath = g_bppPlaylists[plIdx].filePath;
+    // Toggle OFF if already showing this playlist, or return to it if it is open underneath
+    if (ViewToggleOrUnwind(VIEW_BPP, plPath.c_str())) return;
 
     // Read .bpp file
-    FILE* f = _wfopen(g_bppPlaylists[plIdx].filePath.c_str(), L"r,ccs=UTF-8");
-    if (!f) return;
     std::vector<std::wstring> paths;
-    wchar_t line[2048];
-    while (fgetws(line, _countof(line), f)) {
-        size_t len = wcslen(line);
-        while (len > 0 && (line[len-1] == L'\n' || line[len-1] == L'\r')) line[--len] = 0;
-        if (len > 0) paths.push_back(line);
-    }
-    fclose(f);
-    if (paths.empty()) return;
+    if (!ViewReadBpp(plPath, paths)) return;
 
-    LibSaveIfNeeded();
-    g_favActive = false;
+    ViewPush(true);
     g_libActivePlaylist = plIdx;
+    g_libActivePlPath = plPath;
     LibShowTracks(paths);
-    // Uncheck favorites if it was checked
-    HMENU hm = GetMenu(g_hwnd);
-    if (hm) CheckMenuItem(hm, IDM_LIB_FAVORITES, MF_BYCOMMAND | MF_UNCHECKED);
+    ViewShowDone(-1, -1);   // unchecks Favorites if it was checked
 }
 
 void SaveSettings()
@@ -2375,10 +3529,11 @@ void SaveSettings()
     GetIniPath();
     wchar_t buf[64];
     swprintf_s(buf, L"%d", (int)g_bassBoost);  WritePrivateProfileString(L"DSP", L"BassBoost", buf, g_iniPath);
-    swprintf_s(buf, L"%.1f", g_bbFreqLow);        WritePrivateProfileString(L"DSP", L"BBFreqLow", buf, g_iniPath);
-    swprintf_s(buf, L"%.1f", g_bbFreqHigh);       WritePrivateProfileString(L"DSP", L"BBFreqHigh", buf, g_iniPath);
     swprintf_s(buf, L"%.1f", g_bbGainDB);         WritePrivateProfileString(L"DSP", L"BBGainDB", buf, g_iniPath);
+    swprintf_s(buf, L"%d", g_bbMode);             WritePrivateProfileString(L"DSP", L"BBMode", buf, g_iniPath);
+    swprintf_s(buf, L"%.0f", g_mxbAmount);        WritePrivateProfileString(L"DSP", L"MxbAmount", buf, g_iniPath);
     swprintf_s(buf, L"%d", (int)g_mono);        WritePrivateProfileString(L"DSP", L"Mono",     buf, g_iniPath);
+    swprintf_s(buf, L"%d", g_monoMode);         WritePrivateProfileString(L"DSP", L"MonoMode", buf, g_iniPath);
     swprintf_s(buf, L"%d", (int)g_normalize);   WritePrivateProfileString(L"DSP", L"Normalize",buf, g_iniPath);
     swprintf_s(buf, L"%d", g_loudMode);         WritePrivateProfileString(L"DSP", L"LoudMode", buf, g_iniPath);
     // Stream loudness step is intentionally NOT persisted — every launch and
@@ -2429,6 +3584,16 @@ void SaveSettings()
     swprintf_s(buf, L"%d", (int)g_dropLoadDir); WritePrivateProfileString(L"UI", L"DropLoadDir",  buf, g_iniPath);
     swprintf_s(buf, L"%d", (int)g_dropLoadTree); WritePrivateProfileString(L"UI", L"DropLoadTree", buf, g_iniPath);
     swprintf_s(buf, L"%d", (int)g_scrollToPlaying); WritePrivateProfileString(L"UI", L"ScrollToPlaying", buf, g_iniPath);
+    swprintf_s(buf, L"%d", (int)g_minToTray);    WritePrivateProfileString(L"UI", L"MinimizeToTray", buf, g_iniPath);
+    swprintf_s(buf, L"%d", (int)g_artViewEnabled); WritePrivateProfileString(L"UI", L"ArtViewEnabled", buf, g_iniPath);
+    swprintf_s(buf, L"%d", (g_hwndArtView && IsWindow(g_hwndArtView)) ? 1 : 0);
+    WritePrivateProfileString(L"UI", L"ArtViewActive", buf, g_iniPath);
+    if (g_avX != -32768) {
+        swprintf_s(buf, L"%d", g_avX); WritePrivateProfileString(L"UI", L"ArtViewX", buf, g_iniPath);
+        swprintf_s(buf, L"%d", g_avY); WritePrivateProfileString(L"UI", L"ArtViewY", buf, g_iniPath);
+        swprintf_s(buf, L"%d", g_avW); WritePrivateProfileString(L"UI", L"ArtViewW", buf, g_iniPath);
+        swprintf_s(buf, L"%d", g_avH); WritePrivateProfileString(L"UI", L"ArtViewH", buf, g_iniPath);
+    }
     swprintf_s(buf, L"%d", (int)g_shazAllowLocal); WritePrivateProfileString(L"UI", L"ShazamAllowLocal", buf, g_iniPath);
     swprintf_s(buf, L"%d", (int)g_loudHintShown); WritePrivateProfileString(L"UI", L"LoudHintShown", buf, g_iniPath);
     swprintf_s(buf, L"%d", (int)g_globalLimiter);  WritePrivateProfileString(L"DSP", L"GlobalLimiter", buf, g_iniPath);
@@ -2437,6 +3602,7 @@ void SaveSettings()
     WritePrivateProfileString(L"SetsLive", L"Token", g_setsToken, g_iniPath);
     WritePrivateProfileString(L"SetsLive", L"DownloadDir", g_setsDownloadDir, g_iniPath);
     swprintf_s(buf, L"%d", (int)g_shuffle);    WritePrivateProfileString(L"UI", L"Shuffle",       buf, g_iniPath);
+    swprintf_s(buf, L"%d", g_shuffleMode);      WritePrivateProfileString(L"UI", L"ShuffleMode",   buf, g_iniPath);
     swprintf_s(buf, L"%d", g_repeatMode);       WritePrivateProfileString(L"UI", L"RepeatMode",    buf, g_iniPath);
     swprintf_s(buf, L"%.1f", g_seekStep);      WritePrivateProfileString(L"UI", L"SeekStep",      buf, g_iniPath);
     // Save all media folders as pipe-separated list
@@ -2470,10 +3636,15 @@ void LoadSettings()
 #define GETI(sec,key,def) (int)GetPrivateProfileInt(sec, key, def, g_iniPath)
 #define GETF(sec,key,def) ([&]{ GetPrivateProfileString(sec,key,L#def,buf,64,g_iniPath); return (float)_wtof(buf); }())
     g_bassBoost = GETI(L"DSP", L"BassBoost", 0) != 0;
-    g_bbFreqLow = GETF(L"DSP", L"BBFreqLow", 30.0);
-    g_bbFreqHigh = GETF(L"DSP", L"BBFreqHigh", 100.0);
     g_bbGainDB = GETF(L"DSP", L"BBGainDB", 5.0);
+    g_bbMode = GETI(L"DSP", L"BBMode", 0);
+    if (g_bbMode < 0 || g_bbMode > 2) g_bbMode = 0;
+    g_mxbAmount = GETF(L"DSP", L"MxbAmount", 45.0);
+    if (g_mxbAmount < 0.0f)   g_mxbAmount = 0.0f;
+    if (g_mxbAmount > 100.0f) g_mxbAmount = 100.0f;
     g_mono        = GETI(L"DSP", L"Mono",     0) != 0;
+    g_monoMode    = GETI(L"DSP", L"MonoMode", 0);
+    if (g_monoMode < 0 || g_monoMode > 1) g_monoMode = 0;
     g_normalize   = GETI(L"DSP", L"Normalize",0) != 0;
     g_loudMode    = GETI(L"DSP", L"LoudMode", 1);
     if (g_loudMode < 0 || g_loudMode > 3) g_loudMode = 1;
@@ -2534,6 +3705,13 @@ void LoadSettings()
     g_dropLoadDir = GETI(L"UI", L"DropLoadDir", 0) != 0;
     g_dropLoadTree = GETI(L"UI", L"DropLoadTree", 0) != 0;
     g_scrollToPlaying = GETI(L"UI", L"ScrollToPlaying", 0) != 0;
+    g_minToTray       = GETI(L"UI", L"MinimizeToTray", 0) != 0;
+    g_artViewEnabled     = GETI(L"UI", L"ArtViewEnabled", 0) != 0;
+    g_artViewStartActive = GETI(L"UI", L"ArtViewActive", 0) != 0;
+    g_avX = GETI(L"UI", L"ArtViewX", -32768);
+    g_avY = GETI(L"UI", L"ArtViewY", -32768);
+    g_avW = GETI(L"UI", L"ArtViewW", 440);  if (g_avW < 280) g_avW = 440;
+    g_avH = GETI(L"UI", L"ArtViewH", 560);  if (g_avH < 340) g_avH = 560;
     g_shazAllowLocal  = GETI(L"UI", L"ShazamAllowLocal", 0) != 0;
     g_loudHintShown   = GETI(L"UI", L"LoudHintShown", 0) != 0;
     g_globalLimiter   = GETI(L"DSP", L"GlobalLimiter", 1) != 0;
@@ -2543,6 +3721,11 @@ void LoadSettings()
     GetPrivateProfileString(L"SetsLive", L"DownloadDir", L"", g_setsDownloadDir, _countof(g_setsDownloadDir), g_iniPath);
     if (!g_setsServer[0]) wcscpy_s(g_setsServer, L"app.sets.live");
     g_shuffle    = GETI(L"UI", L"Shuffle",       0) != 0;
+    {
+        int sm = GETI(L"UI", L"ShuffleMode", 0) == 1 ? 1 : 0;   // 0 = Default, 1 = Smart
+        if (sm != g_shuffleMode) { g_shuffleMode = sm; SmartShuffleReset(); }
+        UpdateShuffleTip();
+    }
     g_repeatMode = GETI(L"UI", L"RepeatMode",    0);
     if (g_repeatMode < 0 || g_repeatMode > 3) g_repeatMode = 0;
     g_seekStep   = GETF(L"UI", L"SeekStep",      5.0);
@@ -2582,6 +3765,7 @@ void LoadSettings()
     g_rememberSession = GETI(L"UI", L"RememberSession", 0);
     if (g_rememberSession < 0 || g_rememberSession > 2) g_rememberSession = 0;
     // Customizable hotkeys — missing keys fall back to factory defaults
+    bool hkFromIni[HK_COUNT] = {};
     for (int i = 0; i < HK_COUNT; i++) {
         wchar_t key[16]; swprintf_s(key, L"HK%d", i);
         wchar_t val[32] = {};
@@ -2590,9 +3774,23 @@ void LoadSettings()
         if (val[0] && swscanf_s(val, L"%d,%d", &vk, &mods) == 2 && vk >= 0 && vk < 256) {
             g_hotkeys[i].vk = (BYTE)vk;
             g_hotkeys[i].mods = (BYTE)(mods & 7);
+            hkFromIni[i] = true;
         } else {
             g_hotkeys[i].vk = g_hotkeys[i].defVk;
             g_hotkeys[i].mods = g_hotkeys[i].defMods;
+        }
+    }
+    // Upgrade guard: an action newly added in this version gets its factory
+    // key, which may collide with a binding the user saved in an older INI.
+    // The user's binding wins — leave the new action unbound instead.
+    for (int i = 0; i < HK_COUNT; i++) {
+        if (hkFromIni[i] || !g_hotkeys[i].vk) continue;
+        for (int j = 0; j < HK_COUNT; j++) {
+            if (j != i && hkFromIni[j] && g_hotkeys[j].vk == g_hotkeys[i].vk &&
+                g_hotkeys[j].mods == g_hotkeys[i].mods) {
+                g_hotkeys[i].vk = 0; g_hotkeys[i].mods = 0;
+                break;
+            }
         }
     }
 #undef GETI
@@ -2618,16 +3816,35 @@ static void SaveSession()
     if (g_rememberSession == 0) return;
     wchar_t sessPath[MAX_PATH];
     GetSessionPath(sessPath, MAX_PATH);
+    // Views (Favorites / playlist / history / media browser) are temporary: save the
+    // real playlist — the live list when no view is open, else the one at the
+    // bottom of the view stack — never view rows
+    const bool fromStack = !g_viewStack.empty();
+    const std::vector<Track>& list = fromStack ? g_viewStack.front().playlist : g_playlist;
+    int idx = fromStack ? g_viewStack.front().currentIndex : g_currentIndex;
+    bool appendPlaying = false;
+    if (g_nowPlaying.valid) {
+        // The saved index names the playing track itself (appended if the list lacks it)
+        int cur = idx;
+        idx = -1;
+        if (cur >= 0 && cur < (int)list.size() && _wcsicmp(list[cur].path, g_nowPlaying.t.path) == 0) idx = cur;
+        else
+            for (int i = 0; i < (int)list.size(); i++)
+                if (_wcsicmp(list[i].path, g_nowPlaying.t.path) == 0) { idx = i; break; }
+        if (idx < 0) { idx = (int)list.size(); appendPlaying = true; }
+    }
     FILE* f = _wfopen(sessPath, L"w,ccs=UTF-8");
     if (!f) return;
     // Line 1: current track index
-    fwprintf(f, L"%d\n", g_currentIndex);
-    // Line 2: seek position in seconds (0 if mode 1)
-    double pos = (g_rememberSession >= 2 && currentStream) ? GetPlayPos() : 0.0;
+    fwprintf(f, L"%d\n", idx);
+    // Line 2: seek position in seconds (0 if mode 1) — the playing track's own position
+    double pos = (g_rememberSession >= 2 && currentStream && g_nowPlaying.valid) ? GetPlayPos() : 0.0;
     fwprintf(f, L"%.3f\n", pos);
     // Remaining lines: path<TAB>display per track (TAB separates path from display name)
-    for (auto& t : g_playlist)
+    for (auto& t : list)
         fwprintf(f, L"%s\t%s\n", t.path, t.display);
+    if (appendPlaying)
+        fwprintf(f, L"%s\t%s\n", g_nowPlaying.t.path, g_nowPlaying.t.display);
     fclose(f);
 }
 
@@ -2668,6 +3885,8 @@ static bool RestoreSession()
     if (entries.empty()) return false;
     // Rebuild playlist — accept both local files and URLs (radio streams)
     ClearPlaylist();
+    // Missing files are dropped below: map the saved index to its new row
+    int k = 0, mapped = -1;
     for (auto& e : entries) {
         bool isUrl = (_wcsnicmp(e.path.c_str(), L"http://", 7) == 0 || _wcsnicmp(e.path.c_str(), L"https://", 8) == 0 ||
                       _wcsnicmp(e.path.c_str(), L"ftp://", 6) == 0);
@@ -2679,13 +3898,17 @@ static bool RestoreSession()
                 wcsncpy_s(t.display, e.display.c_str(), _TRUNCATE);
             else
                 wcsncpy_s(t.display, Filename(t.path), _TRUNCATE);
+            if (k == savedIdx) mapped = (int)g_playlist.size();
             g_playlist.push_back(t);
             if (hListBox)
                 SendMessage(hListBox, LB_ADDSTRING, 0, (LPARAM)t.display);
         }
+        k++;
     }
     RebuildShuffleOrder();
     if (g_playlist.empty()) return false;
+    // The saved track itself is gone: start at the top, without its seek position
+    if (mapped >= 0) savedIdx = mapped; else { savedIdx = 0; savedPos = 0.0; }
     // Clamp saved index
     if (savedIdx < 0) savedIdx = 0;
     if (savedIdx >= (int)g_playlist.size()) savedIdx = (int)g_playlist.size() - 1;
@@ -2739,9 +3962,10 @@ static void SavePlaylistM3U(HWND hwndParent)
 
     FILE* f = nullptr; _wfopen_s(&f, path, L"w,ccs=UTF-8");
     if (!f) { MessageBox(hwndParent, L"Cannot open file for writing.", L"Save Playlist", MB_ICONERROR); return; }
-    fwprintf(f, L"#EXTM3U\r\n");
+    // Text-mode stream: '\n' is already written as CR LF
+    fwprintf(f, L"#EXTM3U\n");
     for (auto& t : g_playlist)
-        fwprintf(f, L"#EXTINF:-1,%s\r\n%s\r\n", t.display, t.path);
+        fwprintf(f, L"#EXTINF:-1,%s\n%s\n", t.display, t.path);
     fclose(f);
     wchar_t msg[MAX_PATH + 64];
     swprintf_s(msg, L"Saved %d track(s) to playlist.", (int)g_playlist.size());
@@ -2754,12 +3978,46 @@ static bool IsM3U(const wchar_t* p)
     return e && (_wcsicmp(e, L".m3u") == 0 || _wcsicmp(e, L".m3u8") == 0);
 }
 
+// Read a text file into UTF-16, returns false when it cannot be opened
+static bool ReadTextDecoded(const wchar_t* path, std::wstring& text)
+{
+    // Read raw bytes and decode them ourselves: plain .m3u files written by other
+    // players are usually in the ANSI code page, which "ccs=UTF-8" would garble.
+    HANDLE hf = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return false;
+    std::string raw;
+    LARGE_INTEGER fsz = {};
+    if (GetFileSizeEx(hf, &fsz) && fsz.QuadPart > 0 && fsz.QuadPart <= 32 * 1024 * 1024) {
+        raw.resize((size_t)fsz.QuadPart);
+        DWORD got = 0;
+        if (!ReadFile(hf, &raw[0], (DWORD)raw.size(), &got, NULL)) got = 0;
+        raw.resize(got);
+    }
+    CloseHandle(hf);
+    // UTF-16LE BOM -> as is; else UTF-8 (BOM optional) when valid, otherwise ANSI
+    if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+        text.assign((const wchar_t*)(raw.data() + 2), (raw.size() - 2) / sizeof(wchar_t));
+    } else {
+        size_t off = (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB &&
+                      (unsigned char)raw[2] == 0xBF) ? 3 : 0;
+        int n = (int)(raw.size() - off);
+        if (n > 0) {
+            UINT cp = CP_UTF8; DWORD fl = MB_ERR_INVALID_CHARS;
+            int wn = MultiByteToWideChar(cp, fl, raw.data() + off, n, NULL, 0);
+            if (wn == 0) { cp = CP_ACP; fl = 0; wn = MultiByteToWideChar(cp, fl, raw.data() + off, n, NULL, 0); }
+            if (wn > 0) { text.resize(wn); MultiByteToWideChar(cp, fl, raw.data() + off, n, &text[0], wn); }
+        }
+    }
+    return true;
+}
+
 // Load an M3U file from a known path; appends or replaces based on g_dropAppend
 static void LoadM3UFromPath(const wchar_t* path, bool append = false)
 {
-    FILE* f = nullptr; _wfopen_s(&f, path, L"r,ccs=UTF-8");
-    if (!f) return;
+    std::wstring text;
+    if (!ReadTextDecoded(path, text)) return;
     if (!append) ClearPlaylist();
+    else ViewReturnToBase();   // appending belongs in the real playlist, not in a view's temporary rows
     // Extract M3U directory for resolving relative paths
     wchar_t m3uDir[MAX_PATH] = {};
     wcsncpy_s(m3uDir, path, _TRUNCATE);
@@ -2768,13 +4026,38 @@ static void LoadM3UFromPath(const wchar_t* path, bool append = false)
     if (sep) sep[1] = 0; else m3uDir[0] = 0;
 
     wchar_t line[2048];
-    while (fgetws(line, _countof(line), f)) {
+    // #EXTINF title of the next entry: used as the display name of URL entries
+    // (stream names would otherwise be derived from the URL)
+    wchar_t title[MAX_PATH] = L"";
+    bool titled = false;
+    size_t lp = 0;
+    while (lp < text.size()) {
+        size_t nl = text.find(L'\n', lp);
+        size_t le = (nl == std::wstring::npos) ? text.size() : nl;
+        wcsncpy_s(line, _countof(line), text.c_str() + lp, min(le - lp, (size_t)_countof(line) - 1));
+        lp = (nl == std::wstring::npos) ? text.size() : nl + 1;
         int len = (int)wcslen(line);
         while (len > 0 && (line[len-1] == L'\r' || line[len-1] == L'\n')) line[--len] = 0;
-        if (len == 0 || line[0] == L'#') continue;
-        // URLs (http/https) — add directly
-        if (_wcsnicmp(line, L"http://", 7) == 0 || _wcsnicmp(line, L"https://", 8) == 0) {
+        if (len == 0) continue;
+        if (line[0] == L'#') {
+            if (_wcsnicmp(line, L"#EXTINF:", 8) == 0) {
+                const wchar_t* c = wcschr(line, L',');
+                if (c) { c++; while (*c == L' ') c++; wcsncpy_s(title, c, _TRUNCATE); }
+                else title[0] = 0;
+            }
+            continue;
+        }
+        wchar_t ttl[MAX_PATH];
+        wcscpy_s(ttl, title);
+        title[0] = 0;
+        // URLs — add directly
+        if (IsUrlPath(line)) {
             AddTrack(line);
+            if (ttl[0]) {
+                wcsncpy_s(g_playlist.back().display, ttl, _TRUNCATE);
+                if (!g_unsortedPlaylist.empty()) wcsncpy_s(g_unsortedPlaylist.back().display, ttl, _TRUNCATE);
+                titled = true;
+            }
             continue;
         }
         // Try as absolute path first
@@ -2792,9 +4075,10 @@ static void LoadM3UFromPath(const wchar_t* path, bool append = false)
             }
         }
     }
-    fclose(f);
+    if (titled) RefreshListboxStars();   // rebuild row texts with the #EXTINF names
     RebuildShuffleOrder();
-    if (!g_playlist.empty() && g_currentIndex < 0) {
+    // Still playing: its row in the (new) list, or -1 — never row 0
+    if (!SyncCurrentIndexToPlaying() && !g_playlist.empty() && g_currentIndex < 0 && !currentStream) {
         g_currentIndex = 0; SendMessage(hListBox, LB_SETCURSEL, 0, 0);
     }
     UpdateStatusBar();
@@ -2875,18 +4159,47 @@ static float ComputeNormGain(const wchar_t* path)
 void ApplyDSP()
 {
     if (!currentStream) return;
+    // Mono bass already running on this stream: keep its filter state (a reset lets
+    // the low stereo difference through for a moment on every unrelated change)
+    static HSTREAM s_monoBassOn = 0;   // stream DSP_MonoBass was last attached to (0 = not attached)
+    const bool monoBassWasOn = (g_dspMono && s_monoBassOn == currentStream);
     // Remove all DSP
     if (g_dspMono)   { BASS_ChannelRemoveDSP(currentStream, g_dspMono);   g_dspMono   = 0; }
     if (g_dspBass)   { BASS_ChannelRemoveDSP(currentStream, g_dspBass);   g_dspBass   = 0; }
-    if (g_dspLimit)  { BASS_ChannelRemoveDSP(currentStream, g_dspLimit);  g_dspLimit  = 0; }
+    if (g_dspLimit) { BASS_ChannelRemoveDSP(currentStream, g_dspLimit);  g_dspLimit  = 0; }
     if (g_dspGlobalLimit) { BASS_ChannelRemoveDSP(currentStream, g_dspGlobalLimit); g_dspGlobalLimit = 0; }
     if (g_dspRevHdl) { BASS_ChannelRemoveDSP(currentStream, g_dspRevHdl); g_dspRevHdl = 0; }
     if (g_dspSatHdl) { BASS_ChannelRemoveDSP(currentStream, g_dspSatHdl); g_dspSatHdl = 0; }
     if (g_dspVinHdl) { BASS_ChannelRemoveDSP(currentStream, g_dspVinHdl); g_dspVinHdl = 0; }
     if (g_dspHfiHdl) { BASS_ChannelRemoveDSP(currentStream, g_dspHfiHdl); g_dspHfiHdl = 0; }
+    // Recording: the record DSP dies with the master stream it was set on. When a new
+    // master appears mid-recording (radio auto-reconnect), re-attach it if the format
+    // still matches the open file/encoder; otherwise end the recording visibly.
+    if (g_recording && !g_recDsp) {
+        BASS_CHANNELINFO rci = {};
+        BASS_ChannelGetInfo(currentStream, &rci);
+        if ((int)rci.chans == g_recChans && (int)rci.freq == g_recFreq)
+            g_recDsp = BASS_ChannelSetDSP(currentStream, DSP_Record, NULL, 10);
+        else
+            StopRecording();
+    }
     // Reapply
-    if (g_mono)        g_dspMono   = BASS_ChannelSetDSP(currentStream, DSP_Mono,     NULL, 1);
-    if (g_bassBoost)   g_dspBass   = BASS_ChannelSetDSP(currentStream, DSP_BassBoost,NULL, 2);
+    s_monoBassOn = 0;
+    if (g_mono) {
+        if (g_monoMode == 1 && !monoBassWasOn) MonoBassReset();   // fresh filter state when newly attached
+        g_dspMono = BASS_ChannelSetDSP(currentStream,
+            (g_monoMode == 1) ? DSP_MonoBass : DSP_Mono, NULL, 1);
+        if (g_monoMode == 1 && g_dspMono) s_monoBassOn = currentStream;
+    }
+    if (g_bassBoost) {
+        if (g_bbMode == 1 || g_bbMode == 2) {   // fresh MaxxBass state when the DSP is (re)attached
+            MxReset(g_mxb[0]);
+            MxReset(g_mxb[1]);
+        }
+        // MaxxBoost = one DSP running MaxxBass then Classic (between Reverb (3) and Mono (1))
+        g_dspBass = BASS_ChannelSetDSP(currentStream,
+            (g_bbMode == 2) ? DSP_MaxxBoost : (g_bbMode == 1) ? DSP_MaxxBass : DSP_BassBoost, NULL, 2);
+    }
     if (g_normalize) {
         // Loud: output processor runs last in the chain (lowest priority).
         // No decode stream = playing a URL directly (radio / stream link)
@@ -2911,8 +4224,8 @@ void ApplyDSP()
     if (g_hwnd) LayoutControls(g_hwnd);
     // Loud makeup gain — read by DSP_Limiter on the master stream. Setting
     // VOL on the decode stream does nothing (BASS ignores it for decoding).
-    if (g_normalize && g_decStream && g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size())
-        g_loudNormGain = ComputeNormGain(g_playlist[g_currentIndex].path);
+    if (g_normalize && g_decStream && g_nowPlaying.valid)   // the playing track itself (it may not be in the visible list)
+        g_loudNormGain = ComputeNormGain(g_nowPlaying.t.path);
     else
         g_loudNormGain = 1.0f;   // radio/URL streams: limiter only
     BASS_ChannelSetAttribute(currentStream, BASS_ATTRIB_VOL, currentVolume);
@@ -2945,16 +4258,17 @@ void AddFolder(const wchar_t* folder)
 {
     if (g_playlist.empty() && !g_playlistRoot[0])
         wcsncpy_s(g_playlistRoot, folder, _TRUNCATE);
-    wchar_t pat[MAX_PATH]; swprintf_s(pat, L"%s\\*.*", folder);
+    // Truncating formats: a path that doesn't fit MAX_PATH is skipped, not fatal
+    wchar_t pat[MAX_PATH]; if (_snwprintf_s(pat, _countof(pat), _TRUNCATE, L"%s\\*.*", folder) < 0) return;
     WIN32_FIND_DATA fd; HANDLE h = FindFirstFile(pat, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (fd.cFileName[0] == L'.') continue;
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                wchar_t full[MAX_PATH]; swprintf_s(full, L"%s\\%s", folder, fd.cFileName);
+                wchar_t full[MAX_PATH]; if (_snwprintf_s(full, _countof(full), _TRUNCATE, L"%s\\%s", folder, fd.cFileName) < 0) continue;
                 if (IsAudio(full)) AddTrack(full);
             } else if (g_dropLoadTree) {
-                wchar_t sub[MAX_PATH]; swprintf_s(sub, L"%s\\%s", folder, fd.cFileName);
+                wchar_t sub[MAX_PATH]; if (_snwprintf_s(sub, _countof(sub), _TRUNCATE, L"%s\\%s", folder, fd.cFileName) < 0) continue;
                 AddFolder(sub);
             }
         } while (FindNextFile(h, &fd));
@@ -2962,22 +4276,47 @@ void AddFolder(const wchar_t* folder)
     }
 }
 
-// Rescan a folder and append only audio files not already in the playlist
-static void AddFolderNewOnly(const wchar_t* folder, int& added)
+// ASCII-folded path key: equal keys <=> _wcsicmp()==0 (the file never calls setlocale, so _wcsicmp folds A-Z only)
+static std::wstring PathKey(const wchar_t* p) { std::wstring k(p ? p : L""); for (auto& c : k) if (c >= L'A' && c <= L'Z') c += 32; return k; }
+
+// Remove every row flagged in kill[] from g_playlist in ONE pass, plus one matching sort-snapshot entry per removed row.
+static void ErasePlaylistRows(const std::vector<char>& kill)
 {
-    wchar_t pat[MAX_PATH]; swprintf_s(pat, L"%s\\*.*", folder);
+    size_t n = min(kill.size(), g_playlist.size());
+    if (!g_unsortedPlaylist.empty()) {
+        std::map<std::wstring, int> gone;
+        for (size_t i = 0; i < n; i++) if (kill[i]) ++gone[PathKey(g_playlist[i].path)];
+        size_t w = 0;
+        for (size_t r = 0; r < g_unsortedPlaylist.size(); r++) {
+            auto it = gone.find(PathKey(g_unsortedPlaylist[r].path));
+            if (it != gone.end() && it->second > 0) { --it->second; continue; }
+            if (w != r) g_unsortedPlaylist[w] = g_unsortedPlaylist[r];
+            ++w;
+        }
+        g_unsortedPlaylist.erase(g_unsortedPlaylist.begin() + w, g_unsortedPlaylist.end());
+    }
+    size_t w = 0;
+    for (size_t r = 0; r < g_playlist.size(); r++) {
+        if (r < n && kill[r]) continue;
+        if (w != r) g_playlist[w] = g_playlist[r];
+        ++w;
+    }
+    g_playlist.erase(g_playlist.begin() + w, g_playlist.end());
+}
+
+// Rescan a folder and append only audio files not already in the playlist
+static void AddFolderNewOnly(const wchar_t* folder, int& added, std::unordered_set<std::wstring>& have)
+{
+    wchar_t pat[MAX_PATH]; if (_snwprintf_s(pat, _countof(pat), _TRUNCATE, L"%s\\*.*", folder) < 0) return;
     WIN32_FIND_DATA fd; HANDLE h = FindFirstFile(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (fd.cFileName[0] == L'.') continue;
-        wchar_t full[MAX_PATH]; swprintf_s(full, L"%s\\%s", folder, fd.cFileName);
+        wchar_t full[MAX_PATH]; if (_snwprintf_s(full, _countof(full), _TRUNCATE, L"%s\\%s", folder, fd.cFileName) < 0) continue;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (g_dropLoadTree) AddFolderNewOnly(full, added);
+            if (g_dropLoadTree) AddFolderNewOnly(full, added, have);
         } else if (IsAudio(full)) {
-            bool exists = false;
-            for (auto& t : g_playlist)
-                if (_wcsicmp(t.path, full) == 0) { exists = true; break; }
-            if (!exists) { AddTrack(full); added++; }
+            if (have.insert(PathKey(full)).second) { AddTrack(full); added++; }
         }
     } while (FindNextFile(h, &fd));
     FindClose(h);
@@ -2988,9 +4327,13 @@ static void AddFolderNewOnly(const wchar_t* folder, int& added)
 // without interrupting playback (unless the playing file itself is gone).
 static void RefreshPlaylistFolder()
 {
-    if (g_browserActive || !g_playlistRoot[0]) return;
+    // Only the real playlist: views (Favorites / History / .bpp / media browser)
+    // replace g_playlist, and rescanning the root into them would pollute the view.
+    if (LiveViewKind() != VIEW_BASE || !g_playlistRoot[0]) return;
     int added = 0;
-    AddFolderNewOnly(g_playlistRoot, added);
+    std::unordered_set<std::wstring> have; have.reserve(g_playlist.size() * 2);
+    for (auto& t : g_playlist) have.insert(PathKey(t.path));
+    AddFolderNewOnly(g_playlistRoot, added, have);
     // Drop entries whose files no longer exist on disk (keep URLs)
     int removed = 0;
     for (int i = (int)g_playlist.size() - 1; i >= 0; i--) {
@@ -3000,6 +4343,7 @@ static void RefreshPlaylistFolder()
             continue;
         if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES) {
             if (i == g_currentIndex) StopAudio();
+            SnapshotEraseByPath(g_playlist[i].path);
             g_playlist.erase(g_playlist.begin() + i);
             if (hListBox) SendMessage(hListBox, LB_DELETESTRING, i, 0);
             if (g_currentIndex > i) g_currentIndex--;
@@ -3061,9 +4405,10 @@ static void DecDrainFrees()
 
 void StopAudio()
 {
-    // Remember where this local track stopped (Play History resume point)
-    if (currentStream && g_decStream && g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size())
-        UpdatePlayHistoryPos(g_playlist[g_currentIndex].path, GetPlayPos());
+    // Remember where this local track stopped (Play History resume point) — for
+    // the playing track's own record: the visible list may not contain it
+    if (currentStream && g_decStream && g_nowPlaying.valid)
+        UpdatePlayHistoryPos(g_nowPlaying.t.path, GetPlayPos());
     KillTimer(g_hwnd, IDT_PLAYBACK);
     KillTimer(g_hwnd, IDT_SEEK_REPEAT);
     KillTimer(g_hwnd, IDT_PEAK_METER);
@@ -3111,6 +4456,7 @@ void StopAudio()
         BASS_StreamFree(currentStream);
         currentStream = 0;
     }
+    g_nowPlaying.valid = false;   // nothing plays any more (g_currentIndex stays as the resume cursor)
     g_masterFreq = 0;
     g_masterChans = 0;
     g_peakLevel = 0.0f; g_peakHold = 0.0f; g_audioPeakHold = 0.0f; g_audioPeakTime = 0; g_bassLevel = 0.0f;
@@ -3165,11 +4511,14 @@ static DWORD CALLBACK GaplessProc(HSTREAM handle, void* buffer, DWORD length, vo
                     g_decStream = g_decNext;
                     g_decNext = 0;
                     DecDeferFree(oldDec);
-                    PostMessage((HWND)user, WM_PLAYNEXT, 1, 0);
+                    // lParam = this master, so the UI can drop the hand-over if the
+                    // master was replaced/stopped before the message is handled.
+                    PostMessage((HWND)user, WM_PLAYNEXT, 1, (LPARAM)handle);
                 } else {
                     // Format mismatch — can't feed into current master stream.
+                    // Let the master play out its buffered tail (like the no-next
+                    // branch below): BASS_SYNC_END then advances via PlayNext.
                     DecDeferFree(oldDec);
-                    PostMessage((HWND)user, WM_PLAYNEXT, 2, 0);
                     break;
                 }
             } else {
@@ -3226,11 +4575,14 @@ void SeekToSeconds(double sec)
         extern void DcaSeek(double sec);
         // Lock master stream so GaplessProc (mixing thread) can't read the
         // dca decoder mid-seek and pull garbage / crash on a half-updated state.
+        DWORD st = BASS_ChannelIsActive(currentStream);
         BASS_ChannelLock(currentStream, TRUE);
         DcaSeek(rawSec);
         BASS_ChannelSetPosition(currentStream, 0, BASS_POS_BYTE);
         BASS_ChannelLock(currentStream, FALSE);
-        if (currentStream) BASS_ChannelPlay(currentStream, TRUE);
+        // Keep a paused track paused (the flush above already applies the seek)
+        if (currentStream && st != BASS_ACTIVE_PAUSED && st != BASS_ACTIVE_PAUSED_DEVICE)
+            BASS_ChannelPlay(currentStream, TRUE);
         UpdateTimeDisplays();
         if (hSeekCanvas) InvalidateRect(hSeekCanvas, NULL, FALSE);
         return;
@@ -3371,9 +4723,14 @@ void UpdatePlayBtn()
 
 void UpdateWindowTitle()
 {
-    if (g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size()) {
+    // The playing track's own record first (it may not be in the visible list);
+    // nothing playing: the cursor row, as before
+    const wchar_t* name = NULL;
+    if (g_nowPlaying.valid) name = g_nowPlaying.t.display;
+    else if (g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size()) name = g_playlist[g_currentIndex].display;
+    if (name) {
         wchar_t buf[MAX_PATH + 32];
-        swprintf_s(buf, L"%s - %s", g_playlist[g_currentIndex].display, APP_TITLE);
+        _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"%s - %s", name, APP_TITLE);
         SetWindowText(g_hwnd, buf);
     }
     else SetWindowText(g_hwnd, APP_TITLE);
@@ -3412,6 +4769,8 @@ struct DcaDecoder {
     int64_t          pcmFramesOut;   // total PCM frames output
 };
 
+static bool DcaScanSync(FILE* fp, int64_t maxBytes);
+
 static bool IsDtsWav(const wchar_t* path)
 {
     FILE* f = nullptr;
@@ -3425,13 +4784,20 @@ static bool IsDtsWav(const wchar_t* path)
         if (fread(ch, 1, 8, f) != 8) { fclose(f); return false; }
         uint32_t sz = ch[4] | (ch[5] << 8) | (ch[6] << 16) | (ch[7] << 24);
         if (memcmp(ch, "data", 4) == 0) break;
-        fseek(f, sz, SEEK_CUR);
+        // 64-bit seek keeps the unsigned size positive: fseek's 32-bit long would turn
+        // sizes >= 2 GB into a backwards seek and could loop on the same header forever.
+        if (_fseeki64(f, (__int64)sz, SEEK_CUR) != 0) { fclose(f); return false; }
     }
-    uint8_t sync[4];
-    if (fread(sync, 1, 4, f) != 4) { fclose(f); return false; }
+    // Rips often don't start on a frame boundary (read offset, split mid-frame): scan
+    // like the decoder does instead of requiring the sync word at byte 0.
+    bool ok = false;
+    if (DcaScanSync(f, 65536)) {
+        uint8_t fh[DCADEC_FRAME_HEADER_SIZE];
+        size_t fsz = 0;
+        ok = fread(fh, 1, sizeof(fh), f) == sizeof(fh) && dcadec_frame_parse_header(fh, &fsz) >= 0;
+    }
     fclose(f);
-    uint32_t s = ((uint32_t)sync[0] << 24) | ((uint32_t)sync[1] << 16) | ((uint32_t)sync[2] << 8) | sync[3];
-    return (s == DTS_SYNC_CORE_BE || s == DTS_SYNC_CORE_LE || s == DTS_SYNC_CORE_BE14 || s == DTS_SYNC_CORE_LE14);
+    return ok;
 }
 
 // Scan forward from current file position to find next DTS sync word.
@@ -3516,7 +4882,8 @@ static bool DcaDecodeFrame(DcaDecoder* d)
     d->pcmLen = needed;
     d->pcmPos = 0;
     d->pcmFramesOut += ns;
-    g_dcaFramesOut = d->pcmFramesOut;
+    // Only the active decoder drives the play position (the preloaded next one decodes too)
+    if (d == g_dcaDec) g_dcaFramesOut = d->pcmFramesOut;
 
     float scale = 1.0f / (float)(1 << (bps - 1));
     for (int i = 0; i < ns; i++) {
@@ -3565,6 +4932,8 @@ static void DcaFreeData(DcaDecoder* d)
         g_dcaSampleRate = 0;
         g_dcaChannels = 0;
     }
+    if (d == g_dcaDecNext) g_dcaDecNext = nullptr;
+    if (d == g_lastDcaDec) g_lastDcaDec = nullptr;
     if (d->ctx) dcadec_context_destroy(d->ctx);
     if (d->fp)  fclose(d->fp);
     free(d->frameBuf);
@@ -3631,7 +5000,9 @@ static HSTREAM CreateDtsStream(const wchar_t* path)
     }
 
     // Create decoder context
-    dcadec_context* ctx = dcadec_context_create(DCADEC_FLAG_KEEP_DMIX_2CH);
+    // 2CH alone downmixes only frames carrying a custom matrix; with 6CH too, plain 5.1
+    // is folded to stereo as well instead of arriving as 6 planes (only 2 are played).
+    dcadec_context* ctx = dcadec_context_create(DCADEC_FLAG_KEEP_DMIX_2CH | DCADEC_FLAG_KEEP_DMIX_6CH);
     if (!ctx) { fclose(fp); return 0; }
 
     DcaDecoder* d = new DcaDecoder{};
@@ -3650,6 +5021,10 @@ static HSTREAM CreateDtsStream(const wchar_t* path)
     d->samplesPerFrame = 0;
     d->avgFrameBytes = 0;
 
+    // Skip leading junk before the first frame so it doesn't inflate avgFrameBytes
+    if (!DcaScanSync(fp, 65536)) { DcaFreeData(d); return 0; }
+    int64_t firstSyncPos = _ftelli64(fp);
+
     // Decode first frame to get format info
     if (!DcaDecodeFrame(d)) {
         DcaFreeData(d); return 0;
@@ -3657,7 +5032,7 @@ static HSTREAM CreateDtsStream(const wchar_t* path)
 
     // Estimate duration from file size
     int64_t firstFrameFilePos = _ftelli64(fp);
-    int64_t firstFrameBytes = firstFrameFilePos - dataOffset;
+    int64_t firstFrameBytes = firstFrameFilePos - firstSyncPos;
     d->avgFrameBytes = (int)firstFrameBytes;
     if (d->avgFrameBytes > 0 && d->samplesPerFrame > 0 && d->sampleRate > 0) {
         int64_t totalFrames = dataSize / d->avgFrameBytes;
@@ -3747,6 +5122,7 @@ static void FlacMetaCb(const FLAC__StreamDecoder*, const FLAC__StreamMetadata* m
         const FLAC__StreamMetadata_VorbisComment& vc = metadata->data.vorbis_comment;
         for (FLAC__uint32 i = 0; i < vc.num_comments; i++) {
             const char* entry = (const char*)vc.comments[i].entry;
+            if (!entry) continue;   // zero-length comments come back as NULL
             if (_strnicmp(entry, "ENCODER=", 8) == 0) {
                 MultiByteToWideChar(CP_UTF8, 0, entry + 8, -1, d->encoder, 127);
                 d->encoder[127] = 0;
@@ -3760,6 +5136,10 @@ static void FlacErrorCb(const FLAC__StreamDecoder*, FLAC__StreamDecoderErrorStat
 static void FlacFreeData(FlacDecoder* d)
 {
     if (!d) return;
+    // Runs from the stream's free-sync: don't leave the globals pointing at a deleted decoder
+    if (d == g_flacDec) { g_flacDec = nullptr; g_flacDuration = 0; g_flacSampleRate = 0; }
+    if (d == g_flacDecNext) g_flacDecNext = nullptr;
+    if (d == g_lastFlacDec) g_lastFlacDec = nullptr;
     if (d->dec) {
         FLAC__stream_decoder_finish(d->dec);
         FLAC__stream_decoder_delete(d->dec);
@@ -3907,7 +5287,9 @@ void PlayIndex(int idx)
     if (idx < 0 || idx >= (int)g_playlist.size()) return;
     StopAudio();
     g_currentIndex = idx;
+    NowPlayingSetFromRow(idx);   // the playing track's own record (survives list swaps)
     SelectPlayingTrack(idx);
+    SmartShuffleNotePlayed(g_playlist[idx].path);   // Smart shuffle round / history
 
     // Create decode stream (DTS-WAV, FLAC via libFLAC, or normal BASS)
     HSTREAM dec = 0;
@@ -3930,11 +5312,8 @@ void PlayIndex(int idx)
         wchar_t connTitle[512];
         _snwprintf_s(connTitle, _countof(connTitle), _TRUNCATE, L"%s (connecting...) - BillyPro", g_radioStationName);
         SetWindowText(g_hwnd, connTitle);
-        if (!g_browserActive) {
-            SendMessage(hListBox, LB_SETSEL, FALSE, (LPARAM)-1);
-            SendMessage(hListBox, LB_SETSEL, TRUE, (LPARAM)idx);
-            SendMessage(hListBox, LB_SETCURSEL, idx, 0);
-        }
+        // (row selection already done by SelectPlayingTrack above — repeating
+        // it here would force-scroll the view even with scroll-to-playing off)
         UpdateStatusBar();
         RecordPlayHistory(g_playlist[idx].path, dispName);
         RadioConnectAsync(g_playlist[idx].path);
@@ -3966,6 +5345,7 @@ void PlayIndex(int idx)
         wchar_t msg[1200];
         _snwprintf_s(msg, _countof(msg), _TRUNCATE, L"Cannot open:\n%s\n\nBASS error: %d",
             g_playlist[idx].path, BASS_ErrorGetCode());
+        g_nowPlaying.valid = false;   // nothing plays (the index stays as the cursor)
         MessageBox(g_hwnd, msg, L"Playback Error", MB_ICONERROR);
         return;
     }
@@ -3982,6 +5362,7 @@ void PlayIndex(int idx)
     if (!currentStream) {
         BASS_StreamFree(dec);
         g_decStream = 0;
+        g_nowPlaying.valid = false;
         return;
     }
     g_masterFreq  = ci.freq;
@@ -4052,14 +5433,20 @@ void TogglePlayPause()
 void PlayNext()
 {
     // Radio has no queue — step to the next saved radio favorite instead
-    if (g_radioPlaying) { RadioPlayFavOffset(+1); return; }
+    if (g_radioPlaying && RadioPlayFavOffset(+1)) return;
     if (g_playlist.empty()) return;
     // Play Once: stop after current track finishes
     if (g_repeatMode == 3) { StopAudio(); return; }
     // Repeat Track: replay current
     if (g_repeatMode == 1) { PlayIndex(g_currentIndex); return; }
     int next;
-    if (g_shuffle && !g_shuffleOrder.empty()) {
+    // Smart shuffle; radio or a list the round never saw uses the Default / sequential order below
+    if (g_shuffle && g_shuffleMode == 1 && !g_radioPlaying && SmartShuffleListKnown()) {
+        next = SmartShuffleNextIndex();
+        if (next < 0) { SmartShuffleNewListRound(); next = SmartShuffleNextIndex(); }   // this list all played
+        if (next < 0) { StopAudio(); return; }
+    }
+    else if (g_shuffle && !g_shuffleOrder.empty()) {
         int p = 0;
         for (int i = 0; i < (int)g_shuffleOrder.size(); ++i)
             if (g_shuffleOrder[i] == g_currentIndex) { p = i; break; }
@@ -4077,11 +5464,16 @@ void PlayNext()
 void PlayPrev()
 {
     // Radio has no queue — step to the previous saved radio favorite instead
-    if (g_radioPlaying) { RadioPlayFavOffset(-1); return; }
+    if (g_radioPlaying && RadioPlayFavOffset(-1)) return;
     if (g_playlist.empty()) return;
-    if (currentStream && GetPlayPos() > 3.0) { SeekToSeconds(0); return; }
+    if (!g_radioPlaying && currentStream && GetPlayPos() > 3.0) { SeekToSeconds(0); return; }
     int prev;
-    if (g_shuffle && !g_shuffleOrder.empty()) {
+    if (g_shuffle && g_shuffleMode == 1) {
+        prev = SmartShufflePrevIndex();
+        if (prev < 0) prev = g_currentIndex;   // at the start of this round's history: restart the current track
+        if (prev < 0) return;
+    }
+    else if (g_shuffle && !g_shuffleOrder.empty()) {
         int p = 0;
         for (int i = 0; i < (int)g_shuffleOrder.size(); ++i)
             if (g_shuffleOrder[i] == g_currentIndex) { p = i; break; }
@@ -4100,6 +5492,8 @@ static int ComputeNextIndex()
     if (g_playlist.empty() || g_currentIndex < 0) return -1;
     if (g_repeatMode == 3) return -1; // play once: no next track
     if (g_repeatMode == 1) return g_currentIndex; // repeat track
+    if (g_shuffle && g_shuffleMode == 1 && !g_radioPlaying && SmartShuffleListKnown())
+        return SmartShuffleNextIndex();   // same pick as PlayNext
     if (g_shuffle && !g_shuffleOrder.empty()) {
         int p = 0;
         for (int i = 0; i < (int)g_shuffleOrder.size(); ++i)
@@ -4114,6 +5508,13 @@ static int ComputeNextIndex()
     return next;
 }
 
+// What the last PreloadNext() call tried to queue: playlist index and path
+// (-1 / "" = nothing). RefreshPreloadIfStale() compares it with what should be
+// next NOW, so playlist edits, sorts and shuffle toggles re-queue the right track.
+static int     g_preloadIdx = -2;
+static wchar_t g_preloadPath[1024] = L"";
+static wchar_t g_preloadDisplay[MAX_PATH] = L"";   // its plain name (for the now-playing record at the gapless hand-over)
+
 void PreloadNext()
 {
     // Free any previously pre-loaded decode stream. Do it under the master lock:
@@ -4126,7 +5527,12 @@ void PreloadNext()
     g_decNextIdx = -1;
     if (master) BASS_ChannelLock(master, FALSE);
     int next = ComputeNextIndex();
-    if (next < 0 || next >= (int)g_playlist.size()) return;
+    bool haveNext = next >= 0 && next < (int)g_playlist.size();
+    g_preloadIdx = haveNext ? next : -1;
+    wcsncpy_s(g_preloadPath, haveNext ? g_playlist[next].path : L"", _TRUNCATE);
+    if (haveNext) NowPlayingPlainName(g_playlist[next], next, g_preloadDisplay, _countof(g_preloadDisplay));
+    else g_preloadDisplay[0] = L'\0';
+    if (!haveNext) return;
 
     // Create decode stream for next track
     HSTREAM dec = 0;
@@ -4164,6 +5570,18 @@ void PreloadNext()
     if (master) BASS_ChannelLock(master, FALSE);
 }
 
+// Called from the 200 ms playback tick: re-queue the pre-loaded next track when the
+// playlist / order / shuffle state changed since PreloadNext() last ran. Compares
+// against the last ATTEMPT, so an unopenable next file isn't retried every tick.
+static void RefreshPreloadIfStale()
+{
+    if (!currentStream || !g_decStream) return;
+    int want = ComputeNextIndex();
+    if (want < 0 || want >= (int)g_playlist.size()) want = -1;
+    const wchar_t* wp = want >= 0 ? g_playlist[want].path : L"";
+    if (want != g_preloadIdx || _wcsicmp(wp, g_preloadPath) != 0) PreloadNext();
+}
+
 // ============================================================
 //  System Tray Icon
 // ============================================================
@@ -4177,15 +5595,24 @@ void AddTrayIcon(HWND hwnd)
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAYICON;
+    // LR_SHARED: the system caches and owns the icon. This runs on every
+    // minimize-to-tray and the shell keeps its own copy, so a private icon
+    // would leak one handle per minimize.
     nid.hIcon = (HICON)LoadImage(hInst, MAKEINTRESOURCE(IDI_BILLYPRO),
         IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON),
         GetSystemMetrics(SM_CYSMICON),
-        LR_DEFAULTCOLOR);
+        LR_DEFAULTCOLOR | LR_SHARED);
     if (!nid.hIcon)
         nid.hIcon = LoadIcon(NULL, IDI_APPLICATION);
     wcsncpy_s(nid.szTip, L"BillyPro", _TRUNCATE);
-    Shell_NotifyIcon(NIM_ADD, &nid);
+    // The add can fail (shell busy or restarting): don't record an icon that
+    // isn't there, so the next minimize tries again. NIM_DELETE clears an icon
+    // that a timed-out add may still have created.
+    if (!Shell_NotifyIcon(NIM_ADD, &nid)) {
+        Shell_NotifyIcon(NIM_DELETE, &nid);
+        return;
+    }
     g_trayAdded = true;
 }
 
@@ -4212,6 +5639,9 @@ void UpdateTrayTooltip()
         // szTip is only WCHAR[128]; display can be 259 — must truncate, not abort
         _snwprintf_s(nid.szTip, _countof(nid.szTip), _TRUNCATE,
             L"BillyPro - %s", g_playlist[g_currentIndex].display);
+    else if (g_nowPlaying.valid)   // playing a track the visible list doesn't contain
+        _snwprintf_s(nid.szTip, _countof(nid.szTip), _TRUNCATE,
+            L"BillyPro - %s", g_nowPlaying.t.display);
     else
         wcsncpy_s(nid.szTip, L"BillyPro", _TRUNCATE);
     Shell_NotifyIcon(NIM_MODIFY, &nid);
@@ -4295,6 +5725,8 @@ void UpdateStatusBar()
             _snwprintf_s(left, _countof(left), _TRUNCATE, L"%d / %d  %s",
                 g_currentIndex + 1, (int)g_playlist.size(),
                 g_playlist[g_currentIndex].display);
+        else if (g_nowPlaying.valid)   // playing a track the visible list doesn't contain
+            _snwprintf_s(left, _countof(left), _TRUNCATE, L"%s", g_nowPlaying.t.display);
         // Query the decode stream — the master output stream is always 32-bit
         // float and carries no file bitrate; the decode stream reflects the file.
         HSTREAM infoSrc = g_decStream ? g_decStream : currentStream;
@@ -4305,8 +5737,10 @@ void UpdateStatusBar()
 
             // Determine format from file extension (most reliable for FLAC/WAV)
             const wchar_t* fmt = L"Audio";
-            if (g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size()) {
-                const wchar_t* ext = wcsrchr(g_playlist[g_currentIndex].path, L'.');
+            const wchar_t* fmtPath = (g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size())
+                ? g_playlist[g_currentIndex].path : (g_nowPlaying.valid ? g_nowPlaying.t.path : NULL);
+            if (fmtPath) {
+                const wchar_t* ext = wcsrchr(fmtPath, L'.');
                 if (ext) {
                     if (_wcsicmp(ext, L".mp3") == 0) fmt = L"MP3";
                     else if (_wcsicmp(ext, L".flac") == 0) fmt = g_flacDec ? L"FLAC (libFLAC)" : L"FLAC";
@@ -4320,13 +5754,16 @@ void UpdateStatusBar()
                     else if (_wcsicmp(ext, L".aiff") == 0) fmt = L"AIFF";
                 }
             }
-            // Fallback to BASS ctype if extension didn't match
+            // Fallback to BASS ctype if extension didn't match (radio / stream URLs).
+            // The ctype values are enumerations sharing bit 0x10000, so they must be
+            // compared with == (a bitwise test matches MP3 for everything); only
+            // WAV is a real flag. Media Foundation is AAC in practice for URLs.
             if (wcscmp(fmt, L"Audio") == 0) {
-                if (info.ctype & BASS_CTYPE_STREAM_MP3)  fmt = L"MP3";
-                else if (info.ctype & BASS_CTYPE_STREAM_OGG)  fmt = L"OGG";
+                if (info.ctype == BASS_CTYPE_STREAM_MP3)  fmt = L"MP3";
+                else if (info.ctype == BASS_CTYPE_STREAM_OGG)  fmt = L"OGG";
                 else if (info.ctype & BASS_CTYPE_STREAM_WAV)  fmt = L"WAV";
-                else if (info.ctype & BASS_CTYPE_STREAM_AIFF) fmt = L"AIFF";
-                else if (info.ctype & BASS_CTYPE_STREAM_CA)   fmt = L"AAC";
+                else if (info.ctype == BASS_CTYPE_STREAM_AIFF) fmt = L"AIFF";
+                else if (info.ctype == BASS_CTYPE_STREAM_MF || info.ctype == BASS_CTYPE_STREAM_CA) fmt = L"AAC";
             }
 
             const wchar_t* ch = (info.chans == 2) ? L"Stereo" : (info.chans == 1) ? L"Mono" : L"Multi";
@@ -4416,6 +5853,24 @@ static double FracFromX(HWND hwnd, int x)
     return (f < 0.0) ? 0.0 : (f > 1.0) ? 1.0 : f;
 }
 
+// Downloaded fraction (0..1) of a direct stream link, or -1 when there is no such
+// buffer to show (local file, live radio, nothing loaded). Shared by the main
+// seekbar and the artwork view so both draw the same ghost band.
+static double GetBufferedFrac()
+{
+    if (!currentStream || g_decStream || g_radioPlaying) return -1.0;
+    QWORD dl = BASS_StreamGetFilePosition(currentStream, BASS_FILEPOS_DOWNLOAD);
+    QWORD sz = BASS_StreamGetFilePosition(currentStream, BASS_FILEPOS_SIZE);
+    if (dl == (QWORD)-1 || sz == (QWORD)-1 || sz == 0) return -1.0;
+    double f = (double)dl / (double)sz;
+    return f > 1.0 ? 1.0 : f;
+}
+// Muted slate blue, clearly visible against the empty track
+static COLORREF GetBufferedColor(bool dark)
+{
+    return dark ? (COLORREF)0x008A5A34 : (COLORREF)0x00F0C896;
+}
+
 static void PaintSeekBar(HWND hwnd)
 {
     PAINTSTRUCT ps; HDC dc = BeginPaint(hwnd, &ps);
@@ -4428,19 +5883,13 @@ static void PaintSeekBar(HWND hwnd)
 
     // Direct stream: show the downloaded/cached portion as a dimmer band
     // behind the playback fill (like a video player's buffer bar)
-    if (currentStream && !g_decStream && !g_radioPlaying) {
-        QWORD dl = BASS_StreamGetFilePosition(currentStream, BASS_FILEPOS_DOWNLOAD);
-        QWORD sz = BASS_StreamGetFilePosition(currentStream, BASS_FILEPOS_SIZE);
-        if (dl != (QWORD)-1 && sz != (QWORD)-1 && sz > 0) {
-            int bw = (int)((double)dl / (double)sz * W);
-            if (bw > W) bw = W;
-            if (bw > 0) {
-                RECT br2 = { 0, 0, bw, H };
-                // Muted slate blue — clearly visible against the empty track
-                HBRUSH brB = CreateSolidBrush(g_darkMode ? (COLORREF)0x008A5A34
-                                                         : (COLORREF)0x00F0C896);
-                FillRect(dc, &br2, brB); DeleteObject(brB);
-            }
+    {
+        double bf = GetBufferedFrac();
+        int bw = (bf >= 0) ? (int)(bf * W) : 0;
+        if (bw > 0) {
+            RECT br2 = { 0, 0, bw, H };
+            HBRUSH brB = CreateSolidBrush(GetBufferedColor(g_darkMode));
+            FillRect(dc, &br2, brB); DeleteObject(brB);
         }
     }
 
@@ -4469,7 +5918,8 @@ LRESULT CALLBACK SeekBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_PAINT:       PaintSeekBar(hwnd); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_LBUTTONDOWN: {
-        if (!currentStream) return 0;
+        // Live radio has no length or position: nothing to seek to
+        if (!currentStream || g_radioPlaying) return 0;
         SetCapture(hwnd); g_seekDragging = true;
         g_seekDragPos = FracFromX(hwnd, GET_X_LPARAM(lParam)) * GetTrackLength();
         wchar_t buf[16]; FormatTime(g_seekDragPos, buf, _countof(buf));
@@ -4615,8 +6065,15 @@ LRESULT CALLBACK VolBarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
 
     case WM_MOUSEWHEEL: {
+        // hi-res wheels send many small deltas: step 5% per full notch only
+        static int s_wheelAcc = 0;
         int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        currentVolume += (delta > 0) ? 0.05f : -0.05f;
+        if ((delta > 0) != (s_wheelAcc > 0)) s_wheelAcc = 0;   // direction change: drop the remainder
+        s_wheelAcc += delta;
+        int steps = s_wheelAcc / WHEEL_DELTA;
+        if (!steps) return 0;
+        s_wheelAcc -= steps * WHEEL_DELTA;
+        currentVolume += steps * 0.05f;
         if (currentVolume < 0) currentVolume = 0;
         if (currentVolume > 1) currentVolume = 1;
         if (currentVolume > g_peakHold) {
@@ -4691,7 +6148,8 @@ static void DrawBtn(DRAWITEMSTRUCT* dis, BtnType type)
     // No border drawn for transport buttons (Shuffle/Repeat keep theirs below)
 
     int cx = (rc.left + rc.right) / 2, cy = (rc.top + rc.bottom) / 2;
-    COLORREF sym = (pressed || toggled) ? 0xFFFFFF : 0x404040;
+    // Dark mode: light glyph on the charcoal idle face (the hover face is light, so it keeps the dark one)
+    COLORREF sym = (pressed || toggled) ? 0xFFFFFF : (g_darkMode && !hovered) ? g_theme.btnSym : 0x404040;
     int h = 4; // symbol half-size
 
     switch (type) {
@@ -4782,7 +6240,7 @@ static void DrawBtn(DRAWITEMSTRUCT* dis, BtnType type)
         case BTN_REPEAT:     lbl = (g_repeatMode == 1) ? L"Rep.1" : (g_repeatMode == 2) ? L"Rep.All" : (g_repeatMode == 3) ? L"Once" : L"Repeat"; break;
         case BTN_MONO:       lbl = L"Mono";    break;
         case BTN_NORMALIZE:  lbl = L"Loud";    break;
-        case BTN_BASSBOOST:  lbl = L"BassBoost"; break;
+        case BTN_BASSBOOST:  lbl = (g_bbMode == 1) ? L"MaxxBass" : (g_bbMode == 2) ? L"MaxxBoost" : L"BassBoost"; break;
         case BTN_MEDIA:      lbl = L"Library"; break;
         case BTN_DSP:        lbl = L"DSP";     break;
         case BTN_BACK:       lbl = L"\u2190";  break;  // ←
@@ -4791,6 +6249,12 @@ static void DrawBtn(DRAWITEMSTRUCT* dis, BtnType type)
         }
         DrawText(dc, lbl, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, of); DeleteObject(hf);
+        // Mode mark (Mono Bass, Smart Shuffle): a short line under the label, in the
+        // label colour on the active face (the labels have no descenders, so it stays clear)
+        if (toggled && ((type == BTN_MONO && g_monoMode == 1) || (type == BTN_SHUFFLE && g_shuffleMode == 1))) {
+            RECT mk = { cx - 6, rc.bottom - 3, cx + 6, rc.bottom - 2 };
+            HBRUSH mb = CreateSolidBrush(sym); FillRect(dc, &mk, mb); DeleteObject(mb);
+        }
         break;
     }
     }
@@ -4892,7 +6356,7 @@ static void ShowLoudHintBalloon()
         ti.uFlags = TTF_TRACK | TTF_ABSOLUTE;
         ti.hwnd = g_hwnd;
         ti.uId = 1;
-        ti.lpszText = (LPWSTR)L"Right-click this button for more options:\nloudness modes for files, intensity slider for streams.";
+        ti.lpszText = (LPWSTR)L"Right-click for modes\nand stream intensity";
         SendMessage(g_hwndLoudHint, TTM_ADDTOOL, 0, (LPARAM)&ti);
         SendMessage(g_hwndLoudHint, TTM_SETTITLE, TTI_INFO, (LPARAM)L"Loud");
         SendMessage(g_hwndLoudHint, TTM_SETMAXTIPWIDTH, 0, 300);
@@ -4931,6 +6395,23 @@ LRESULT CALLBACK BtnHotProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         InvalidateRect(hwnd, NULL, TRUE);
         UpdateWindow(hwnd);
     }
+    // Right-click on Mono button: Full mono / Mono bass picker.
+    // Picking a mode also switches Mono on.
+    if (msg == WM_RBUTTONUP && hwnd == hMonoBtn) {
+        HMENU hm = CreatePopupMenu();
+        AppendMenu(hm, MF_STRING | (g_monoMode == 0 ? MF_CHECKED : 0), 1, L"Full Mono");
+        AppendMenu(hm, MF_STRING | (g_monoMode == 1 ? MF_CHECKED : 0), 2, L"Mono Bass");
+        POINT pt; GetCursorPos(&pt);
+        int cmd = TrackPopupMenu(hm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
+        DestroyMenu(hm);
+        if (cmd == 1 || cmd == 2) {
+            g_monoMode = cmd - 1;
+            if (!g_mono) g_mono = true;
+            ApplyDSP(); SaveSettings();
+            InvalidateRect(hMonoBtn, NULL, TRUE);
+        }
+        return 0;
+    }
     // Right-click on Loud button: intensity slider while streaming,
     // otherwise the Soft/Normal/Modern/Loud mode picker
     if (msg == WM_RBUTTONUP && hwnd == hNormalizeBtn) {
@@ -4951,6 +6432,60 @@ LRESULT CALLBACK BtnHotProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             ApplyDSP();
             SaveSettings();
             InvalidateRect(hNormalizeBtn, NULL, TRUE);
+        }
+        return 0;
+    }
+    // Right-click on BassBoost button: mode picker (Classic / MaxxBass sub
+    // synthesizer / MaxxBoost = both) + sub intensity presets. Picking a mode also enables it.
+    if (msg == WM_RBUTTONUP && hwnd == hBassBoostBtn) {
+        static const int      AMTS[4]    = { 25, 45, 70, 95 };
+        static const wchar_t* AMTN[4]    = { L"Subtle", L"Balanced", L"Strong", L"Maximum" };
+        int cur = (int)(g_mxbAmount + 0.5f);
+        int nearIdx = 0, bestD = 1 << 30;
+        for (int j = 0; j < 4; j++) { int d = abs(cur - AMTS[j]); if (d < bestD) { bestD = d; nearIdx = j; } }
+        HMENU hm = CreatePopupMenu();
+        AppendMenu(hm, MF_STRING | (g_bbMode == 0 ? MF_CHECKED : 0), 1, L"Classic Bass Boost");
+        AppendMenu(hm, MF_STRING | (g_bbMode == 1 ? MF_CHECKED : 0), 2, L"MaxxBass");
+        AppendMenu(hm, MF_STRING | (g_bbMode == 2 ? MF_CHECKED : 0), 3, L"MaxxBoost");
+        AppendMenu(hm, MF_SEPARATOR, 0, NULL);
+        HMENU hAmt = CreatePopupMenu();
+        for (int i = 0; i < 4; i++)
+            AppendMenu(hAmt, MF_STRING | (i == nearIdx ? MF_CHECKED : 0), 10 + i, AMTN[i]);
+        AppendMenu(hm, MF_POPUP, (UINT_PTR)hAmt, L"Sub Intensity");
+        POINT pt; GetCursorPos(&pt);
+        int cmd = TrackPopupMenu(hm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
+        DestroyMenu(hm);
+        if (cmd >= 1 && cmd <= 3) {
+            g_bbMode = cmd - 1;
+            if (!g_bassBoost) g_bassBoost = true;
+            ApplyDSP(); SaveSettings();
+            InvalidateRect(hBassBoostBtn, NULL, TRUE);
+            OptAudioSyncBassControls();
+        } else if (cmd >= 10 && cmd <= 13) {
+            g_mxbAmount = (float)AMTS[cmd - 10];
+            if (!g_bassBoost) g_bassBoost = true;
+            ApplyDSP(); SaveSettings();
+            InvalidateRect(hBassBoostBtn, NULL, TRUE);
+            OptAudioSyncBassControls();
+        }
+        return 0;
+    }
+    // Right-click on Shuffle button: mode picker (Default / Smart). Picking a mode also turns shuffle on.
+    if (msg == WM_RBUTTONUP && hwnd == hShuffleBtn) {
+        HMENU hm = CreatePopupMenu();
+        AppendMenu(hm, MF_STRING | (g_shuffleMode == 0 ? MF_CHECKED : 0), 1, L"Shuffle");
+        AppendMenu(hm, MF_STRING | (g_shuffleMode == 1 ? MF_CHECKED : 0), 2, L"Smart Shuffle");
+        POINT pt; GetCursorPos(&pt);
+        int cmd = TrackPopupMenu(hm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, g_hwnd, NULL);
+        DestroyMenu(hm);
+        if (cmd == 1 || cmd == 2) {
+            if (g_shuffleMode != cmd - 1) { g_shuffleMode = cmd - 1; SmartShuffleReset(); }
+            g_shuffle = true;
+            CheckMenuItem(GetMenu(g_hwnd), IDM_PLAY_SHUFFLE, MF_BYCOMMAND | MF_CHECKED);
+            InvalidateRect(hShuffleBtn, NULL, TRUE);
+            UpdateShuffleTip();
+            SaveSettings();
+            if (currentStream) PreloadNext();
         }
         return 0;
     }
@@ -5030,6 +6565,7 @@ static void ReorderTrack(int srcIdx, int destIdx)
     }
 }
 
+static bool s_lbNavClick = false;   // the current click already navigated the browser
 LRESULT CALLBACK ListBoxProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     // ── Keyboard ──────────────────────────────────────────────
@@ -5046,6 +6582,8 @@ LRESULT CALLBACK ListBoxProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             return 0;
         }
         if (wParam == VK_DELETE) {
+            // Browser rows are g_browserItems, not g_playlist (the hidden playing queue)
+            if (g_browserActive) return 0;
             int total = (int)SendMessage(hwnd, LB_GETCOUNT, 0, 0);
             std::vector<int> toDelete;
             for (int i = 0; i < total; i++)
@@ -5062,11 +6600,21 @@ LRESULT CALLBACK ListBoxProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 if (idx >= 0 && idx < (int)g_playlist.size())
                     g_undoRemove.push_back({g_playlist[idx], idx});
             std::sort(toDelete.begin(), toDelete.end(), std::greater<int>());
+            // Rows erased above the playing track shift it up. Stop before erasing so
+            // StopAudio() records the play-history position against the right track.
+            int curShift = 0;
             bool stopNeeded = false;
+            for (int idx : toDelete) {
+                if (idx < 0 || idx >= (int)g_playlist.size()) continue;
+                if (idx == g_currentIndex) stopNeeded = true;
+                else if (idx < g_currentIndex) curShift++;
+            }
+            if (stopNeeded) StopAudio();
             bool favChanged = false;
+            std::vector<char> kill(g_playlist.size(), 0);   // rows erased in one pass after the loop
+            SendMessage(hwnd, WM_SETREDRAW, FALSE, 0);
             for (int idx : toDelete) {
                 if (idx >= 0 && idx < (int)g_playlist.size()) {
-                    if (idx == g_currentIndex) stopNeeded = true;
                     // Favorites view: deleting a row also removes the favorite itself
                     if (g_favActive) {
                         for (auto it = g_favorites.begin(); it != g_favorites.end(); ++it)
@@ -5075,12 +6623,15 @@ LRESULT CALLBACK ListBoxProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                                 g_favorites.erase(it); favChanged = true; break;
                             }
                     }
-                    g_playlist.erase(g_playlist.begin() + idx);
+                    kill[idx] = 1;
                     SendMessage(hwnd, LB_DELETESTRING, idx, 0);
                 }
             }
+            ErasePlaylistRows(kill);
+            SendMessage(hwnd, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(hwnd, NULL, TRUE);
             if (favChanged) SaveFavorites();
-            if (stopNeeded) StopAudio();
+            g_currentIndex -= curShift;
             RebuildShuffleOrder();
             g_currentIndex = min(g_currentIndex, (int)g_playlist.size() - 1);
             if (!g_playlist.empty())
@@ -5090,10 +6641,13 @@ LRESULT CALLBACK ListBoxProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         if (wParam == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) {
             // Undo last remove — re-insert tracks in forward order
+            if (g_browserActive) return 0;   // rows are browser items, not g_playlist
             if (!g_undoRemove.empty()) {
                 for (auto& u : g_undoRemove) {
                     int ins = min(u.idx, (int)g_playlist.size());
                     g_playlist.insert(g_playlist.begin() + ins, u.t);
+                    if (g_currentIndex >= ins) g_currentIndex++;   // keep the playing track's row
+                    if (!g_unsortedPlaylist.empty()) g_unsortedPlaylist.push_back(u.t);
                     SendMessage(hwnd, LB_INSERTSTRING, ins, (LPARAM)u.t.display);
                 }
                 g_undoRemove.clear();
@@ -5113,6 +6667,7 @@ LRESULT CALLBACK ListBoxProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     // ── Left button: drag-reorder (plain click) vs range select (Shift) ──
     if (msg == WM_LBUTTONDOWN) {
+        s_lbNavClick = false;
         bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
         bool ctrlDown = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
 
@@ -5124,6 +6679,9 @@ LRESULT CALLBACK ListBoxProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_lbDragFrom = idx;
                 g_lbDragCur = idx;
                 g_lbDragMoved = false;
+                // The default proc (which would SetFocus) is skipped here; take focus so
+                // Delete/Enter/arrows reach this listbox after a toolbar button was clicked.
+                if (GetFocus() != hwnd) SetFocus(hwnd);
                 SetCapture(hwnd);
                 // Select this item
                 SendMessage(hwnd, LB_SETSEL, FALSE, (LPARAM)-1);
@@ -5178,6 +6736,7 @@ LRESULT CALLBACK ListBoxProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 // In browser mode, single-click navigates into folders
                 if (g_browserActive && from >= 0 && from < (int)g_browserItems.size()
                     && g_browserItems[from].isDir) {
+                    s_lbNavClick = true;
                     BrowserNavigate(from);
                 }
             }
@@ -5244,6 +6803,8 @@ LRESULT CALLBACK ListBoxProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
 
+    // The 2nd click of a double-click on a folder would act on the new contents
+    if (msg == WM_LBUTTONDBLCLK && s_lbNavClick) { s_lbNavClick = false; return 0; }
     return CallWindowProc(g_OldListProc, hwnd, msg, wParam, lParam);
 }
 
@@ -5318,7 +6879,7 @@ static void TagToWide(const char* tag, wchar_t* out, size_t n)
 
 struct AudioInfoData {
     int     trackIdx;               // playlist index (-1 when opened from browser)
-    wchar_t path[MAX_PATH];         // file path (always valid)
+    wchar_t path[1024];             // file path (always valid); Track::path size, so stream URLs keep their token
 };
 
 // Artwork raw bytes for drag/drop export
@@ -5341,8 +6902,22 @@ static bool SaveArtToTemp(wchar_t* outPath, size_t n)
     return written == g_artSize;
 }
 
-// Load artwork bitmap at a given size
-static HBITMAP LoadEmbeddedArtworkSized(HSTREAM stream, int size)
+// Skip an APIC description (fp = its first byte, e = frame end, enc = the frame's
+// text-encoding byte). UTF-16 (enc 1/2) ends with two zero bytes and contains zero bytes.
+static const BYTE* ApicSkipDesc(const BYTE* fp, const BYTE* e, BYTE enc)
+{
+    if (enc == 1 || enc == 2) {
+        while (fp + 1 < e && (fp[0] | fp[1])) fp += 2;
+        return (fp + 1 < e) ? fp + 2 : e;
+    }
+    while (fp < e && *fp) fp++;
+    if (fp < e) fp++;
+    return fp;
+}
+
+// Load artwork bitmap at a given size. keepRaw = false (worker threads) leaves the
+// UI-thread globals g_artBytes/g_artSize/g_artExt untouched and only decodes.
+static HBITMAP LoadEmbeddedArtworkSized(HSTREAM stream, int size, bool keepRaw = true)
 {
     const void* id3v2 = BASS_ChannelGetTags(stream, BASS_TAG_ID3V2);
     if (!id3v2) return NULL;
@@ -5367,20 +6942,23 @@ static HBITMAP LoadEmbeddedArtworkSized(HSTREAM stream, int size)
             const char* mimeStart = (const char*)fp;
             while (fp < p + fsize && *fp) fp++;
             if (fp < p + fsize) {
-                if (strstr(mimeStart, "png")) wcscpy_s(g_artExt, L".png");
-                else wcscpy_s(g_artExt, L".jpg");
+                if (keepRaw) {
+                    if (strstr(mimeStart, "png")) wcscpy_s(g_artExt, L".png");
+                    else wcscpy_s(g_artExt, L".jpg");
+                }
                 fp++;
             }
             if (fp < p + fsize) fp++;
-            while (fp < p + fsize && *fp) fp++;
-            if (fp < p + fsize) fp++;
+            fp = ApicSkipDesc(fp, p + fsize, p[0]);
             DWORD imgSize = (DWORD)(p + fsize - fp);
             if (imgSize > 0) {
                 // Save raw bytes for drag/drop
-                FreeArtBytes();
-                g_artBytes = new BYTE[imgSize];
-                memcpy(g_artBytes, fp, imgSize);
-                g_artSize = imgSize;
+                if (keepRaw) {
+                    FreeArtBytes();
+                    g_artBytes = new BYTE[imgSize];
+                    memcpy(g_artBytes, fp, imgSize);
+                    g_artSize = imgSize;
+                }
                 // Decode to bitmap
                 HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, imgSize);
                 if (hg) {
@@ -5599,8 +7177,7 @@ static HBITMAP LoadThumbFromID3v2(FILE* f, int size)
             while (fp < p + fsize && *fp) fp++;
             if (fp < p + fsize) fp++;
             if (fp < p + fsize) fp++;
-            while (fp < p + fsize && *fp) fp++;
-            if (fp < p + fsize) fp++;
+            fp = ApicSkipDesc(fp, p + fsize, p[0]);
             DWORD imgSize = (DWORD)(p + fsize - fp);
             if (imgSize > 100) return DecodeImageToThumb(fp, imgSize, size);
         }
@@ -5631,17 +7208,18 @@ static HBITMAP LoadThumbFromFLAC(FILE* f, int size)
             // PICTURE block format: pictureType(4) + mimeLen(4) + mime + descLen(4) + desc +
             //                       width(4) + height(4) + depth(4) + colors(4) + dataLen(4) + data
             if (blockLen < 32) return NULL;
-            DWORD mimeLen = ((DWORD)bp[4] << 24) | ((DWORD)bp[5] << 16) | ((DWORD)bp[6] << 8) | bp[7];
-            DWORD off = 8 + mimeLen;
+            // Lengths are untrusted 32-bit fields: 64-bit arithmetic so the bounds checks can't wrap
+            ULONGLONG mimeLen = ((DWORD)bp[4] << 24) | ((DWORD)bp[5] << 16) | ((DWORD)bp[6] << 8) | bp[7];
+            ULONGLONG off = 8 + mimeLen;
             if (off + 4 > blockLen) return NULL;
-            DWORD descLen = ((DWORD)bp[off] << 24) | ((DWORD)bp[off+1] << 16) | ((DWORD)bp[off+2] << 8) | bp[off+3];
+            ULONGLONG descLen = ((DWORD)bp[off] << 24) | ((DWORD)bp[off+1] << 16) | ((DWORD)bp[off+2] << 8) | bp[off+3];
             off += 4 + descLen;
             if (off + 20 > blockLen) return NULL;
             off += 16; // skip width, height, depth, colors
-            DWORD dataLen = ((DWORD)bp[off] << 24) | ((DWORD)bp[off+1] << 16) | ((DWORD)bp[off+2] << 8) | bp[off+3];
+            ULONGLONG dataLen = ((DWORD)bp[off] << 24) | ((DWORD)bp[off+1] << 16) | ((DWORD)bp[off+2] << 8) | bp[off+3];
             off += 4;
             if (off + dataLen > blockLen || dataLen < 100) return NULL;
-            return DecodeImageToThumb(bp + off, dataLen, size);
+            return DecodeImageToThumb(bp + off, (DWORD)dataLen, size);
         } else {
             fseek(f, blockLen, SEEK_CUR);
         }
@@ -5689,8 +7267,7 @@ static HBITMAP LoadThumbFromWAV(FILE* f, int size)
                                 while (fp < p + fsize && *fp) fp++;
                                 if (fp < p + fsize) fp++;
                                 if (fp < p + fsize) fp++;
-                                while (fp < p + fsize && *fp) fp++;
-                                if (fp < p + fsize) fp++;
+                                fp = ApicSkipDesc(fp, p + fsize, p[0]);
                                 DWORD imgSize = (DWORD)(p + fsize - fp);
                                 if (imgSize > 100) return DecodeImageToThumb(fp, imgSize, size);
                             }
@@ -5757,8 +7334,7 @@ static HBITMAP LoadThumbFromFile(const wchar_t* path, int size)
                             while (fp < p + fsize && *fp) fp++;
                             if (fp < p + fsize) fp++;
                             if (fp < p + fsize) fp++;
-                            while (fp < p + fsize && *fp) fp++;
-                            if (fp < p + fsize) fp++;
+                            fp = ApicSkipDesc(fp, p + fsize, p[0]);
                             DWORD imgSize = (DWORD)(p + fsize - fp);
                             if (imgSize > 100) {
                                 result = DecodeImageToThumb(fp, imgSize, size);
@@ -5789,7 +7365,7 @@ static DWORD WINAPI ThumbUrlThread(LPVOID param)
     BASS_SetConfig(BASS_CONFIG_NET_TIMEOUT, 8000);
     HSTREAM s = BASS_StreamCreateURL(url8.c_str(), 0, 0, NULL, NULL);
     if (s) {
-        j->bm = LoadEmbeddedArtworkSized(s, j->size);
+        j->bm = LoadEmbeddedArtworkSized(s, j->size, false);   // worker thread: decode only
         BASS_StreamFree(s);
     }
     if (g_hwnd) PostMessage(g_hwnd, WM_THUMB_READY, (WPARAM)j, 0);
@@ -5797,6 +7373,7 @@ static DWORD WINAPI ThumbUrlThread(LPVOID param)
     return 0;
 }
 
+static int g_thumbJobs = 0;   // UI thread only: URL thumbnail fetches in flight
 static HBITMAP GetThumbForPath(const wchar_t* path)
 {
     std::wstring key(path);
@@ -5804,14 +7381,19 @@ static HBITMAP GetThumbForPath(const wchar_t* path)
     if (it != g_thumbCache.end())
         return (it->second && it->second != (HBITMAP)1) ? it->second : g_thumbPlaceholder;
 
+    // Bound the cache: every entry with artwork owns a GDI bitmap and a process may hold only ~10,000 GDI handles.
+    // Rows still on screen are simply decoded again on their next paint.
+    if (g_thumbCache.size() >= 2000) ClearThumbCache();
+
     // Stream URLs (Sets.LIVE favorites etc.): the artwork lives in the remote
     // file's tags — fetch it async, draw the placeholder meanwhile. The
     // (HBITMAP)1 sentinel marks "fetch in flight" so we only spawn once.
     if (IsUrlPath(path)) {
+        if (g_thumbJobs >= 4) return g_thumbPlaceholder;   // no sentinel: the row asks again on a later paint
         g_thumbCache[key] = (HBITMAP)1;
         ThumbUrlJob* j = new ThumbUrlJob{ key, THUMB_SZ, NULL };
         HANDLE th = CreateThread(NULL, 0, ThumbUrlThread, j, 0, NULL);
-        if (th) CloseHandle(th);
+        if (th) { CloseHandle(th); g_thumbJobs++; }
         else { g_thumbCache[key] = NULL; delete j; }   // thread failed — give up quietly
         return g_thumbPlaceholder;
     }
@@ -6281,15 +7863,22 @@ static LRESULT CALLBACK PMgrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
             if (GetOpenFileName(&ofn)) {
                 GetLibDir();
-                // Remove any previous custom art, then copy the new image in
-                wchar_t oldArt[MAX_PATH];
-                if (PMgrCustomArtPath(g_bppPlaylists[sel], oldArt, MAX_PATH))
-                    DeleteFileW(oldArt);
-                const wchar_t* ext = wcsrchr(img, L'.');
+                // Copy the new image in first; remove the previous custom art only once the
+                // copy succeeded (and never when the user re-picked that same file)
+                const wchar_t* fnm = wcsrchr(img, L'\\');
+                const wchar_t* ext = wcsrchr(fnm ? fnm : img, L'.');
                 wchar_t dst[MAX_PATH];
-                swprintf_s(dst, L"%s\\%s%s", g_plDir, g_bppPlaylists[sel].name.c_str(),
-                    ext ? ext : L".jpg");
-                CopyFileW(img, dst, FALSE);
+                if (_snwprintf_s(dst, _countof(dst), _TRUNCATE, L"%s\\%s%s", g_plDir,
+                        g_bppPlaylists[sel].name.c_str(), ext ? ext : L".jpg") < 0) break;
+                wchar_t oldArt[MAX_PATH];
+                bool hadOld = PMgrCustomArtPath(g_bppPlaylists[sel], oldArt, MAX_PATH);
+                if (_wcsicmp(img, dst) != 0) {
+                    if (!CopyFileW(img, dst, FALSE)) {
+                        MessageBox(hwnd, L"Could not copy the image.", L"Set Artwork", MB_ICONERROR);
+                        break;
+                    }
+                    if (hadOld && _wcsicmp(oldArt, dst) != 0) DeleteFileW(oldArt);
+                }
                 PMgrClearArt();
                 InvalidateRect(hList, NULL, TRUE);
             }
@@ -6313,12 +7902,12 @@ static LRESULT CALLBACK PMgrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                     FILE* src = _wfopen(g_bppPlaylists[sel].filePath.c_str(), L"r,ccs=UTF-8");
                     FILE* dst = src ? _wfopen(file, L"w,ccs=UTF-8") : NULL;
                     if (src && dst) {
-                        fwprintf(dst, L"#EXTM3U\r\n");
+                        fwprintf(dst, L"#EXTM3U\n");   // text mode already writes CR LF
                         wchar_t line[2048];
                         while (fgetws(line, _countof(line), src)) {
                             size_t len = wcslen(line);
                             while (len > 0 && (line[len-1] == L'\n' || line[len-1] == L'\r')) line[--len] = 0;
-                            if (len > 0) fwprintf(dst, L"%s\r\n", line);
+                            if (len > 0) fwprintf(dst, L"%s\n", line);
                         }
                     }
                     if (src) fclose(src);
@@ -6345,18 +7934,32 @@ static LRESULT CALLBACK PMgrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 wcsncpy_s(base, fn ? fn + 1 : file, _TRUNCATE);
                 wchar_t* d2 = wcsrchr(base, L'.'); if (d2) *d2 = 0;
                 wchar_t dst[MAX_PATH];
-                swprintf_s(dst, L"%s\\%s.bpp", g_plDir, base);
+                // Not truncated silently: a clipped name would lose the .bpp extension
+                if (_snwprintf_s(dst, _countof(dst), _TRUNCATE, L"%s\\%s.bpp", g_plDir, base) < 0) {
+                    MessageBox(hwnd, L"The playlist file name is too long to import.", L"Import Playlist", MB_ICONWARNING);
+                    break;
+                }
+                if (_wcsicmp(file, dst) != 0 && GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES) {
+                    wchar_t q[MAX_PATH + 80];
+                    _snwprintf_s(q, _countof(q), _TRUNCATE, L"A playlist named \"%s\" already exists.\nOverwrite it?", base);
+                    if (MessageBox(hwnd, q, L"Import Playlist", MB_YESNO | MB_ICONWARNING) != IDYES) break;
+                }
                 const wchar_t* ext = wcsrchr(file, L'.');
                 if (ext && (_wcsicmp(ext, L".m3u") == 0 || _wcsicmp(ext, L".m3u8") == 0)) {
                     // Convert M3U -> .bpp: keep file paths + URLs, resolve relative paths
                     wchar_t m3uDir[MAX_PATH];
                     wcsncpy_s(m3uDir, file, _TRUNCATE);
                     wchar_t* sep = wcsrchr(m3uDir, L'\\'); if (sep) sep[1] = 0; else m3uDir[0] = 0;
-                    FILE* src = _wfopen(file, L"r,ccs=UTF-8");
-                    FILE* out = src ? _wfopen(dst, L"w,ccs=UTF-8") : NULL;
-                    if (src && out) {
+                    std::wstring text;
+                    FILE* out = ReadTextDecoded(file, text) ? _wfopen(dst, L"w,ccs=UTF-8") : NULL;
+                    if (out) {
                         wchar_t line[2048];
-                        while (fgetws(line, _countof(line), src)) {
+                        size_t lp = 0;
+                        while (lp < text.size()) {
+                            size_t nl = text.find(L'\n', lp);
+                            size_t le = (nl == std::wstring::npos) ? text.size() : nl;
+                            wcsncpy_s(line, _countof(line), text.c_str() + lp, min(le - lp, (size_t)_countof(line) - 1));
+                            lp = (nl == std::wstring::npos) ? text.size() : nl + 1;
                             size_t len = wcslen(line);
                             while (len > 0 && (line[len-1] == L'\n' || line[len-1] == L'\r')) line[--len] = 0;
                             if (len == 0 || line[0] == L'#') continue;
@@ -6372,11 +7975,11 @@ static LRESULT CALLBACK PMgrWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             }
                         }
                     }
-                    if (src) fclose(src);
                     if (out) fclose(out);
                 } else {
                     CopyFileW(file, dst, FALSE);
                 }
+                PMgrClearArt();   // an overwritten playlist must not keep its old cached mosaic
                 PMgrRefresh(hwnd);
             }
             break;
@@ -6472,15 +8075,31 @@ static std::vector<BYTE> ExtractAPICFrame(const BYTE* tagData, DWORD tagSize, BY
 {
     const BYTE* p = tagData;
     const BYTE* end = p + tagSize;
-    while (p + 10 < end) {
+    auto validId = [](const BYTE* q) {
+        for (int i = 0; i < 4; i++) if (!((q[i] >= 'A' && q[i] <= 'Z') || (q[i] >= '0' && q[i] <= '9'))) return false;
+        return true;
+    };
+    while (p + 10 < end && p[0] != 0) {
         char fid[5] = {}; memcpy(fid, p, 4);
         DWORD fsize;
         if (ver >= 4) fsize = ((p[4] & 0x7F) << 21) | ((p[5] & 0x7F) << 14) | ((p[6] & 0x7F) << 7) | (p[7] & 0x7F);
         else          fsize = (p[4] << 24) | (p[5] << 16) | (p[6] << 8) | p[7];
-        if (fsize == 0 || p + 10 + fsize > end) break;
+        if (fsize == 0 && validId(p)) { p += 10; continue; }   // empty frame (seen in the wild): skip it
+        if (fsize == 0 || fsize > (DWORD)(end - p - 10)) break;
         if (strcmp(fid, "APIC") == 0 && fsize > 10) {
+            // A misread size (e.g. a v2.4 tag written with plain sizes) would truncate the
+            // picture: only accept it if the next byte starts a frame, padding or the tag end
+            const BYTE* nx = p + 10 + fsize;
+            if (nx < end && nx[0] != 0 && (end - nx < 4 || !validId(nx))) return {};
             // Return the entire frame (header + data)
             std::vector<BYTE> frame(p, p + 10 + fsize);
+            if (ver >= 4) {
+                // The new tag is v2.3: plain big-endian size, no v2.4 frame flags
+                if (p[9] & 0x0F) return {};   // compressed/encrypted/unsynchronised/data-length frame: not reusable in a v2.3 tag
+                frame[4] = (BYTE)(fsize >> 24); frame[5] = (BYTE)(fsize >> 16);
+                frame[6] = (BYTE)(fsize >> 8);  frame[7] = (BYTE)fsize;
+                frame[8] = 0; frame[9] = 0;
+            }
             return frame;
         }
         p += 10 + fsize;
@@ -6488,11 +8107,146 @@ static std::vector<BYTE> ExtractAPICFrame(const BYTE* tagData, DWORD tagSize, BY
     return {};
 }
 
+// Helper: copy every frame of an old v2.3/v2.4 tag that the tag writers don't rebuild
+// (album artist, disc, BPM, comments, lyrics, TXXX, GEOB, ...) into the new v2.3 frame list.
+// 'out' already holds the newly built frames: an old TIT2/TPE1/TALB/TYER/TRCK/TCON (and an
+// old TDRC, which a new TYER replaces) is dropped only if 'out' has its replacement or if
+// clearEmpty is set; otherwise an empty field keeps the file's existing value.
+// Undoes v2.3 unsynchronisation, skips an extended header, and reads v2.4 tags written with
+// plain instead of syncsafe frame sizes (old iTunes). Returns false, copying nothing, for tags
+// it can't walk safely (v2.2, v2.4 unsynchronisation, a bad extended header size).
+static bool AppendPreservedID3Frames(std::vector<BYTE>& out, const BYTE* tag, DWORD tagSize,
+    BYTE ver, BYTE tagFlags, bool keepAPIC, bool clearEmpty)
+{
+    if (!tag || (ver != 3 && ver != 4)) return false;
+    if (ver == 4 && (tagFlags & 0x80)) return false;   // v2.4 unsynchronisation: not handled
+    std::vector<BYTE> resync;
+    if (tagFlags & 0x80) {                              // v2.3 tag-level unsynchronisation: FF 00 -> FF
+        resync.reserve(tagSize);
+        for (DWORD i = 0; i < tagSize; i++) {
+            resync.push_back(tag[i]);
+            if (tag[i] == 0xFF && i + 1 < tagSize && tag[i + 1] == 0) i++;
+        }
+        if (resync.empty()) return false;
+        tag = resync.data(); tagSize = (DWORD)resync.size();
+    }
+    if (tagFlags & 0x40) {                              // extended header: skip it
+        if (tagSize < 4) return false;
+        DWORD ext;
+        if (ver == 3) {                                 // size excludes its own 4 bytes
+            ext = ((DWORD)tag[0] << 24) | (tag[1] << 16) | (tag[2] << 8) | tag[3];
+            if (ext > tagSize - 4) return false;
+            ext += 4;
+        } else {                                        // syncsafe size includes itself
+            if ((tag[0] | tag[1] | tag[2] | tag[3]) & 0x80) return false;
+            ext = ((DWORD)tag[0] << 21) | (tag[1] << 14) | (tag[2] << 7) | tag[3];
+            if (ext < 6 || ext > tagSize) return false;
+        }
+        tag += ext; tagSize -= ext;
+    }
+    const BYTE* end = tag + tagSize;
+    auto validId = [](const BYTE* q) {
+        for (int i = 0; i < 4; i++) if (!((q[i] >= 'A' && q[i] <= 'Z') || (q[i] >= '0' && q[i] <= '9'))) return false;
+        return true;
+    };
+    auto frameSize = [](const BYTE* q, bool syncsafe) -> DWORD {
+        if (syncsafe) return ((DWORD)(q[4] & 0x7F) << 21) | ((q[5] & 0x7F) << 14) | ((q[6] & 0x7F) << 7) | (q[7] & 0x7F);
+        return ((DWORD)q[4] << 24) | (q[5] << 16) | (q[6] << 8) | q[7];
+    };
+    // v2.4 frame sizes are syncsafe, but some writers (old iTunes) used plain sizes. Read plain
+    // sizes only if that walk is clean (lands only on frame headers, ends at padding or the tag
+    // end) and the syncsafe walk is not. If neither is clean, read syncsafe sizes but stop at
+    // the first frame whose size could be misread, so a truncated frame is never copied.
+    bool syncsafe = false, ssClean = true;
+    if (ver == 4) {
+        auto walksClean = [&](bool ss) {
+            const BYTE* q = tag;
+            while (q < end && q[0] != 0) {
+                if (end - q < 10 || !validId(q)) return false;
+                if (ss && ((q[4] | q[5] | q[6] | q[7]) & 0x80)) return false;
+                DWORD n = frameSize(q, ss);
+                if (n > (DWORD)(end - q - 10)) return false;
+                q += 10 + n;
+            }
+            return true;
+        };
+        ssClean = walksClean(true);
+        syncsafe = ssClean || !walksClean(false);
+    }
+    // Which rebuilt IDs the new frame list already contains
+    static const char* const rebuilt[] = { "TIT2", "TPE1", "TALB", "TYER", "TDRC", "TRCK", "TCON" };
+    bool replaced[7] = {};
+    for (size_t q = 0; q + 10 <= out.size(); ) {
+        for (int i = 0; i < 7; i++) if (memcmp(&out[q], rebuilt[i], 4) == 0) replaced[i] = true;
+        q += 10 + (((size_t)out[q + 4] << 24) | (out[q + 5] << 16) | (out[q + 6] << 8) | out[q + 7]);
+    }
+    if (replaced[3]) replaced[4] = true;               // a new TYER replaces an old TDRC
+    const BYTE* p = tag;
+    while (end - p >= 10 && p[0] != 0) {
+        if (!validId(p)) break;
+        DWORD fsize = frameSize(p, syncsafe);
+        if (fsize > (DWORD)(end - p - 10)) break;
+        if (fsize == 0) { p += 10; continue; }         // empty frame (seen in the wild): skip it
+        if (syncsafe && !ssClean) {
+            if ((p[4] | p[5] | p[6] | p[7]) & 0x80) break;   // not a syncsafe size
+            // Unconfirmed by what follows while the plain reading would also fit: ambiguous, stop
+            const BYTE* nx = p + 10 + fsize;
+            bool confirmed = nx == end || nx[0] == 0 || (end - nx >= 4 && validId(nx));
+            DWORD plainSz = frameSize(p, false);
+            if (!confirmed && plainSz != fsize && plainSz <= (DWORD)(end - p - 10)) break;
+        }
+        bool skip = false;
+        for (int i = 0; i < 7; i++) if (memcmp(p, rebuilt[i], 4) == 0) { skip = clearEmpty || replaced[i]; break; }
+        if (!keepAPIC && memcmp(p, "APIC", 4) == 0) skip = true;
+        if (ver >= 4 && p[9] != 0) skip = true;   // v2.4-only frame formats can't be carried into v2.3
+        if (!skip) {
+            size_t at = out.size();
+            out.insert(out.end(), p, p + 10 + fsize);
+            if (ver >= 4) {
+                out[at + 4] = (BYTE)(fsize >> 24); out[at + 5] = (BYTE)(fsize >> 16);
+                out[at + 6] = (BYTE)(fsize >> 8);  out[at + 7] = (BYTE)fsize;
+                out[at + 8] = 0; out[at + 9] = 0;
+            }
+        }
+        p += 10 + fsize;
+    }
+    return true;
+}
+
+// Helper: write a file's new content to "<path>.bptmp" and only then move it over the
+// original, so a failed read/write (full disk, removed drive, killed process) never leaves
+// a truncated audio file behind. A locked or read-only target fails with the original intact.
+static bool SafeReplaceFile(const wchar_t* path, const std::vector<std::pair<const BYTE*, size_t>>& parts)
+{
+    std::wstring tmp = std::wstring(path) + L".bptmp";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    for (auto& pt : parts) {
+        const BYTE* p = pt.first; size_t left = pt.second;
+        while (ok && left) {
+            DWORD n = left > 0x1000000 ? 0x1000000 : (DWORD)left, wr = 0;
+            ok = WriteFile(h, p, n, &wr, NULL) && wr == n;
+            p += n; left -= n;
+        }
+    }
+    CloseHandle(h);
+    // ReplaceFileW keeps the original's creation time, attributes, ACL and alternate streams;
+    // MoveFileExW is the fallback for file systems that don't support it
+    if (ok) ok = ReplaceFileW(path, tmp.c_str(), NULL, REPLACEFILE_IGNORE_MERGE_ERRORS, NULL, NULL) != 0
+              || MoveFileExW(tmp.c_str(), path, MOVEFILE_REPLACE_EXISTING) != 0;
+    // Delete the temp file only while the original still exists: a ReplaceFileW that failed
+    // half-way can remove the original, and then the temp file holds the only copy
+    if (!ok && GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) DeleteFileW(tmp.c_str());
+    return ok;
+}
+
 static std::vector<BYTE> BuildAPICFrame(const BYTE* imgData, DWORD imgSize); // forward decl
 
 static bool WriteID3v2ToMP3(const wchar_t* path,
     const wchar_t* title, const wchar_t* artist, const wchar_t* album,
-    const wchar_t* year,  const wchar_t* track,  const wchar_t* genre)
+    const wchar_t* year,  const wchar_t* track,  const wchar_t* genre,
+    bool clearEmpty = false)   // true: an empty field removes the existing frame (only when the caller showed the file's tags)
 {
     HANDLE hf = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (hf == INVALID_HANDLE_VALUE) return false;
@@ -6502,31 +8256,40 @@ static bool WriteID3v2ToMP3(const wchar_t* path,
     BYTE hdr[10]; DWORD rd;
     ReadFile(hf, hdr, 10, &rd, NULL);
     DWORD audioOffset = 0;
-    std::vector<BYTE> existingAPIC;
+    std::vector<BYTE> oldTag;
+    BYTE oldVer = 0, oldFlags = 0;
     if (rd == 10 && memcmp(hdr, "ID3", 3) == 0) {
         DWORD sz = ((DWORD)(hdr[6] & 0x7F) << 21) | ((DWORD)(hdr[7] & 0x7F) << 14) |
                    ((DWORD)(hdr[8] & 0x7F) << 7)  | (hdr[9] & 0x7F);
         audioOffset = 10 + sz;
-        // Read existing tag to preserve APIC
-        std::vector<BYTE> oldTag(sz);
+        oldVer = hdr[3]; oldFlags = hdr[5];
+        // Read existing tag to preserve its other frames and the APIC
+        oldTag.resize(sz);
         SetFilePointer(hf, 10, NULL, FILE_BEGIN);
-        ReadFile(hf, oldTag.data(), sz, &rd, NULL);
-        existingAPIC = ExtractAPICFrame(oldTag.data(), sz, hdr[3]);
+        if (!ReadFile(hf, oldTag.data(), sz, &rd, NULL) || rd != sz) { CloseHandle(hf); return false; }
     }
     DWORD audioSize = (audioOffset < (DWORD)fs.QuadPart) ? ((DWORD)fs.QuadPart - audioOffset) : 0;
     std::vector<BYTE> audio(audioSize);
     SetFilePointer(hf, audioOffset, NULL, FILE_BEGIN);
-    ReadFile(hf, audio.data(), audioSize, &rd, NULL);
+    // A short read would be written back as silence: fail instead
+    if (audioSize && (!ReadFile(hf, audio.data(), audioSize, &rd, NULL) || rd != audioSize)) { CloseHandle(hf); return false; }
     CloseHandle(hf);
+    // A v2.4 tag may end with a 10-byte "3DI" footer that its size doesn't count: drop it too
+    if (oldVer == 4 && (oldFlags & 0x10) && audio.size() >= 10 && memcmp(audio.data(), "3DI", 3) == 0)
+        audio.erase(audio.begin(), audio.begin() + 10);
 
     // Build new text frames
     std::vector<BYTE> frames;
     BuildID3v2TextFrames(frames, title, artist, album, year, track, genre);
     // Artwork: prefer g_artBytes (new from Discogs), fall back to existing APIC from file
-    if (g_artBytes && g_artSize > 100) {
+    bool newArt = g_artBytes && g_artSize > 100;
+    if (newArt) {
         auto apicFrame = BuildAPICFrame(g_artBytes, g_artSize);
         frames.insert(frames.end(), apicFrame.begin(), apicFrame.end());
-    } else if (!existingAPIC.empty()) {
+    }
+    bool kept = AppendPreservedID3Frames(frames, oldTag.data(), (DWORD)oldTag.size(), oldVer, oldFlags, !newArt, clearEmpty);
+    if (!kept && !newArt && !oldTag.empty()) {
+        auto existingAPIC = ExtractAPICFrame(oldTag.data(), (DWORD)oldTag.size(), oldVer);
         frames.insert(frames.end(), existingAPIC.begin(), existingAPIC.end());
     }
 
@@ -6535,23 +8298,17 @@ static bool WriteID3v2ToMP3(const wchar_t* path,
     BYTE ss[4] = { (BYTE)((bodySize >> 21) & 0x7F), (BYTE)((bodySize >> 14) & 0x7F),
                    (BYTE)((bodySize >> 7)  & 0x7F), (BYTE)(bodySize & 0x7F) };
 
-    hf = CreateFile(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return false;
-    DWORD wr;
     BYTE id3hdr[10] = {'I','D','3', 3, 0, 0, ss[0], ss[1], ss[2], ss[3]};
-    WriteFile(hf, id3hdr, 10, &wr, NULL);
-    if (!frames.empty()) WriteFile(hf, frames.data(), (DWORD)frames.size(), &wr, NULL);
     std::vector<BYTE> pad(padSz, 0);
-    WriteFile(hf, pad.data(), padSz, &wr, NULL);
-    if (!audio.empty()) WriteFile(hf, audio.data(), audioSize, &wr, NULL);
-    CloseHandle(hf);
-    return true;
+    return SafeReplaceFile(path, { {id3hdr, 10}, {frames.data(), frames.size()},
+                                   {pad.data(), padSz}, {audio.data(), audio.size()} });
 }
 
 // Write Vorbis Comment tags to a FLAC file using libFLAC metadata API
 static bool WriteTagsToFLAC(const wchar_t* path,
     const wchar_t* title, const wchar_t* artist, const wchar_t* album,
-    const wchar_t* year, const wchar_t* track, const wchar_t* genre)
+    const wchar_t* year, const wchar_t* track, const wchar_t* genre,
+    bool clearEmpty = false)   // true: an empty field removes the existing comment (only when the caller showed the file's tags)
 {
     // libFLAC uses char* paths — convert to UTF-8
     int utfLen = WideCharToMultiByte(CP_UTF8, 0, path, -1, NULL, 0, NULL, NULL);
@@ -6588,7 +8345,8 @@ static bool WriteTagsToFLAC(const wchar_t* path,
 
     // Helper: set or replace a comment field
     auto setField = [&](const char* fieldName, const wchar_t* value) {
-        if (!value || !value[0]) return;
+        if (!value) return;
+        if (!value[0]) { if (clearEmpty) FLAC__metadata_object_vorbiscomment_remove_entries_matching(vc, fieldName); return; }
         int vLen = WideCharToMultiByte(CP_UTF8, 0, value, -1, NULL, 0, NULL, NULL);
         std::string utf8val(vLen, '\0');
         WideCharToMultiByte(CP_UTF8, 0, value, -1, &utf8val[0], vLen, NULL, NULL);
@@ -6656,7 +8414,8 @@ static bool WriteTagsToFLAC(const wchar_t* path,
 // Write ID3v2 tags to a WAV file (embeds an "id3 " chunk in the RIFF structure)
 static bool WriteID3v2ToWAV(const wchar_t* path,
     const wchar_t* title, const wchar_t* artist, const wchar_t* album,
-    const wchar_t* year, const wchar_t* track, const wchar_t* genre)
+    const wchar_t* year, const wchar_t* track, const wchar_t* genre,
+    bool clearEmpty = false)   // true: an empty field removes the existing frame (only when the caller showed the file's tags)
 {
     // Read entire file
     HANDLE hf = CreateFile(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
@@ -6672,34 +8431,55 @@ static bool WriteID3v2ToWAV(const wchar_t* path,
     // Verify RIFF/WAVE
     if (rd < 12 || memcmp(fileData.data(), "RIFF", 4) != 0 || memcmp(fileData.data() + 8, "WAVE", 4) != 0)
         return false;
+    // Refuse a malformed chunk list (a size past EOF such as a 0xFFFFFFFF streaming size, a
+    // missing pad byte, trailing junk): an id3 chunk appended there would land inside the audio
+    {
+        size_t p = 12;
+        while (p + 8 <= fileData.size()) {
+            DWORD sz = fileData[p+4] | (fileData[p+5] << 8) | (fileData[p+6] << 16) | (fileData[p+7] << 24);
+            if (sz > fileData.size() - p - 8) return false;
+            p += 8 + (size_t)sz + (sz & 1);
+        }
+        if (p != fileData.size() && p != fileData.size() + 1) return false;   // +1: only the last pad byte is missing
+    }
 
-    // Build ID3v2 text frames + preserve existing artwork from old id3 chunk
+    // Build ID3v2 text frames + preserve the other frames / artwork of the old id3 chunk
     std::vector<BYTE> frames;
     BuildID3v2TextFrames(frames, title, artist, album, year, track, genre);
-    // Artwork: prefer g_artBytes (new from Discogs), fall back to existing APIC
-    if (g_artBytes && g_artSize > 100) {
-        auto apicFrame = BuildAPICFrame(g_artBytes, g_artSize);
-        frames.insert(frames.end(), apicFrame.begin(), apicFrame.end());
-    } else {
+    // Find the old id3 chunk's tag. Large chunks (the data chunk) are skipped, not a reason
+    // to stop: this function itself appends the id3 chunk after data.
+    const BYTE* oldTag = NULL; DWORD oldTagSz = 0; BYTE oldVer = 0, oldFlags = 0;
+    {
         size_t scanPos = 12;
         while (scanPos + 8 <= fileData.size()) {
             DWORD chSz = fileData[scanPos+4] | (fileData[scanPos+5] << 8) | (fileData[scanPos+6] << 16) | (fileData[scanPos+7] << 24);
-            if (chSz == 0 || chSz > 50 * 1024 * 1024) break;
+            if (chSz > fileData.size() - scanPos - 8) break;   // a 0-size chunk still advances by 8
             bool isId3Ch = (memcmp(&fileData[scanPos], "id3 ", 4) == 0 || memcmp(&fileData[scanPos], "ID3 ", 4) == 0 || memcmp(&fileData[scanPos], "ID32", 4) == 0);
             if (isId3Ch && chSz > 10) {
                 size_t dataStart = scanPos + 8;
                 if (dataStart + 10 <= fileData.size() && memcmp(&fileData[dataStart], "ID3", 3) == 0) {
-                    DWORD oldTagSz = ((fileData[dataStart+6] & 0x7F) << 21) | ((fileData[dataStart+7] & 0x7F) << 14) |
+                    DWORD sz = ((fileData[dataStart+6] & 0x7F) << 21) | ((fileData[dataStart+7] & 0x7F) << 14) |
                         ((fileData[dataStart+8] & 0x7F) << 7) | (fileData[dataStart+9] & 0x7F);
-                    if (dataStart + 10 + oldTagSz <= fileData.size()) {
-                        auto apic = ExtractAPICFrame(&fileData[dataStart + 10], oldTagSz, fileData[dataStart + 3]);
-                        if (!apic.empty()) frames.insert(frames.end(), apic.begin(), apic.end());
+                    if (dataStart + 10 + sz <= fileData.size()) {
+                        oldTag = &fileData[dataStart + 10]; oldTagSz = sz;
+                        oldVer = fileData[dataStart + 3]; oldFlags = fileData[dataStart + 5];
                     }
                 }
                 break;
             }
             scanPos += 8 + ((chSz + 1) & ~1);
         }
+    }
+    // Artwork: prefer g_artBytes (new from Discogs), fall back to existing APIC
+    bool newArt = g_artBytes && g_artSize > 100;
+    if (newArt) {
+        auto apicFrame = BuildAPICFrame(g_artBytes, g_artSize);
+        frames.insert(frames.end(), apicFrame.begin(), apicFrame.end());
+    }
+    bool kept = AppendPreservedID3Frames(frames, oldTag, oldTagSz, oldVer, oldFlags, !newArt, clearEmpty);
+    if (!kept && !newArt && oldTag) {
+        auto apic = ExtractAPICFrame(oldTag, oldTagSz, oldVer);
+        if (!apic.empty()) frames.insert(frames.end(), apic.begin(), apic.end());
     }
 
     DWORD padSz = 64;
@@ -6717,6 +8497,7 @@ static bool WriteID3v2ToWAV(const wchar_t* path,
 
     // Remove existing "id3 " or "ID3 " or "ID32" chunk from the WAV
     std::vector<BYTE> newFile;
+    newFile.reserve(fileData.size() + id3Chunk.size() + 16);   // no regrowth copies of a large file
     newFile.insert(newFile.end(), fileData.begin(), fileData.begin() + 12); // RIFF header
     size_t pos = 12;
     while (pos + 8 <= fileData.size()) {
@@ -6727,9 +8508,11 @@ static bool WriteID3v2ToWAV(const wchar_t* path,
             size_t end = pos + 8 + alignedSz;
             if (end > fileData.size()) end = fileData.size();
             newFile.insert(newFile.end(), fileData.begin() + pos, fileData.begin() + end);
+            if (end - pos < 8 + (size_t)alignedSz) newFile.push_back(0);   // restore a missing last pad byte
         }
         pos += 8 + alignedSz;
     }
+    std::vector<BYTE>().swap(fileData);   // no longer needed: free it before the write
 
     // Append new id3 chunk
     DWORD id3ChunkSz = (DWORD)id3Chunk.size();
@@ -6747,12 +8530,7 @@ static bool WriteID3v2ToWAV(const wchar_t* path,
     newFile[7] = (BYTE)((riffSize >> 24) & 0xFF);
 
     // Write back
-    hf = CreateFile(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    if (hf == INVALID_HANDLE_VALUE) return false;
-    DWORD wr;
-    WriteFile(hf, newFile.data(), (DWORD)newFile.size(), &wr, NULL);
-    CloseHandle(hf);
-    return wr == (DWORD)newFile.size();
+    return SafeReplaceFile(path, { {newFile.data(), newFile.size()} });
 }
 
 // ============================================================
@@ -6926,6 +8704,7 @@ static std::vector<BYTE> HttpGetBinary(const wchar_t* url, int timeoutSec = 10)
     WinHttpCloseHandle(hSession);
     return result;
 }
+static bool LooksLikeImage(const std::vector<BYTE>& d) { return d.size() > 100 && ((d[0]==0xFF && d[1]==0xD8 && d[2]==0xFF) || (d[0]==0x89 && d[1]=='P' && d[2]=='N' && d[3]=='G')); }
 
 // Build an APIC (ID3v2 picture) frame from raw JPEG/PNG bytes
 static std::vector<BYTE> BuildAPICFrame(const BYTE* imgData, DWORD imgSize)
@@ -6980,7 +8759,9 @@ static void ParseFilename(const wchar_t* filename, wchar_t* artist, int aLen, wc
     wchar_t* dot = wcsrchr(name, L'.'); if (dot) *dot = L'\0';
     // Skip leading track numbers like "01. " or "01 - "
     wchar_t* p = name;
-    while (*p >= L'0' && *p <= L'9') p++;
+    { wchar_t* d = p; while (*d >= L'0' && *d <= L'9') d++;
+      // leading digits count as a track number only when a separator follows (keeps 2Pac, 10cc, 24K Magic, 1979)
+      if (d > p && (*d == L'.' || *d == L' ' || *d == L'-' || *d == L'_')) p = d; }
     while (*p == L'.' || *p == L' ' || *p == L'-') p++;
 
     // Find all " - " separators
@@ -7043,13 +8824,10 @@ static void DiscogsSearch(const wchar_t* artist, const wchar_t* title, HWND hSta
     else { if (hStatus) SetWindowText(hStatus, L"Enter artist or title to search."); return; }
 
     std::string enc = UrlEncode(query.c_str());
-    wchar_t url[1024];
-    // Convert encoded query to wide
-    wchar_t wenc[512] = {};
-    MultiByteToWideChar(CP_UTF8, 0, enc.c_str(), -1, wenc, 512);
-    swprintf_s(url, L"https://api.discogs.com/database/search?q=%s&type=release&per_page=20", wenc);
+    // enc is pure ASCII (unreserved chars or %XX), so widening char by char is exact and has no length limit
+    std::wstring url = L"https://api.discogs.com/database/search?q=" + std::wstring(enc.begin(), enc.end()) + L"&type=release&per_page=20";
 
-    std::string resp = DiscogsHttpGet(url);
+    std::string resp = DiscogsHttpGet(url.c_str());
     if (resp.empty()) {
         if (hStatus) SetWindowText(hStatus, L"Failed to connect. Check internet/token.");
         return;
@@ -7059,7 +8837,9 @@ static void DiscogsSearch(const wchar_t* artist, const wchar_t* title, HWND hSta
     // Simple approach: scan for "id": patterns within the results array
     const char* results = strstr(resp.c_str(), "\"results\"");
     if (!results) {
-        if (hStatus) SetWindowText(hStatus, L"No results found.");
+        // e.g. 401 / 429 bodies are {"message":"..."}: show the server's reason
+        std::wstring m = JsonGet(resp.c_str(), "message");
+        if (hStatus) SetWindowText(hStatus, m.empty() ? L"No results found." : m.c_str());
         return;
     }
     const char* arr = strchr(results, '[');
@@ -7156,7 +8936,7 @@ static void DiscogsFetchRelease(int releaseId, DiscogsResult* out)
     std::wstring wtitle = JsonGet(resp.c_str(), "title");
     if (!wtitle.empty()) wcsncpy_s(out->title, wtitle.c_str(), _TRUNCATE);
     std::wstring wyear = JsonGet(resp.c_str(), "year");
-    if (!wyear.empty()) wcsncpy_s(out->year, wyear.c_str(), _TRUNCATE);
+    if (!wyear.empty() && wyear != L"0")wcsncpy_s(out->year, wyear.c_str(), _TRUNCATE);
 
     // Artists array: get first artist name
     const char* artists = strstr(resp.c_str(), "\"artists\"");
@@ -7268,18 +9048,20 @@ static void DiscogsFillAllTracks(int releaseId, DiscogsResult* release, HWND hSt
         return;
 
     // Stop playback if any of these files is playing
-    bool wasPlaying = (currentStream != 0);
+    bool wasPlaying = (currentStream != 0 && g_decStream != 0);   // local file playback only; URL/radio streams hold no file lock
     int savedIdx = g_currentIndex;
     double savedPos = GetPlayPos();
     if (wasPlaying) StopAudio();
 
     // Download artwork once
     std::vector<BYTE> artImg;
+    // Drop leftovers (previewed cover, the Info file's own art): without a valid download each
+    // file must keep its own artwork rather than get a stale picture
+    FreeArtBytes();
     if (release->coverUrl[0]) {
         if (hStatus) SetWindowText(hStatus, L"Downloading artwork...");
         artImg = HttpGetBinary(release->coverUrl);
-        if (!artImg.empty() && artImg.size() > 100) {
-            FreeArtBytes();
+        if (LooksLikeImage(artImg)) {
             g_artSize = (DWORD)artImg.size();
             g_artBytes = new BYTE[g_artSize];
             memcpy(g_artBytes, artImg.data(), g_artSize);
@@ -7321,7 +9103,7 @@ static void DiscogsFillAllTracks(int releaseId, DiscogsResult* release, HWND hSt
             ok = WriteTagsToFLAC(path, trackTitle, cleanArtist, release->title, release->year, trackNum, release->genre);
         else if (ext && _wcsicmp(ext, L".wav") == 0)
             ok = WriteID3v2ToWAV(path, trackTitle, cleanArtist, release->title, release->year, trackNum, release->genre);
-        if (ok) okCount++;
+        if (ok) { okCount++; ColumnCacheForget(path); }
     }
 
     // Clear thumbnail cache for all files
@@ -7445,6 +9227,9 @@ static LRESULT CALLBACK DiscogsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             // Populate list
             HWND hList = GetDlgItem(hwnd, ID_DCG_LIST);
             SendMessage(hList, LB_RESETCONTENT, 0, 0);
+            // LB_SETCURSEL below raises no LBN_SELCHANGE: drop the previous search's preview here
+            if (g_dcgPreviewBmp) { DeleteObject(g_dcgPreviewBmp); g_dcgPreviewBmp = NULL; }
+            InvalidateRect(GetDlgItem(hwnd, ID_DCG_ARTWORK), NULL, TRUE);
             for (auto& r : g_dcgResults)
                 SendMessage(hList, LB_ADDSTRING, 0, (LPARAM)r.display);
             if (!g_dcgResults.empty())
@@ -7489,7 +9274,7 @@ static LRESULT CALLBACK DiscogsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (r.coverUrl[0]) {
                 SetDlgItemText(hwnd, ID_DCG_STATUS, L"Downloading cover artwork...");
                 std::vector<BYTE> imgData = HttpGetBinary(r.coverUrl);
-                if (!imgData.empty() && imgData.size() > 100) {
+                if (LooksLikeImage(imgData)) {
                     // Store as global artwork bytes for Save Tags to embed
                     FreeArtBytes();
                     g_artSize = (DWORD)imgData.size();
@@ -7498,10 +9283,10 @@ static LRESULT CALLBACK DiscogsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     // Detect extension
                     if (imgData[0] == 0x89 && imgData[1] == 'P') wcscpy_s(g_artExt, L".png");
                     else wcscpy_s(g_artExt, L".jpg");
-                    // Refresh artwork display in Audio Info
+                    // Refresh artwork display in Audio Info (it paints a cached bitmap; WM_APP + 10 hands it a new one)
                     if (g_hwndInfoParent && IsWindow(g_hwndInfoParent)) {
-                        HWND hArtCtl = GetDlgItem(g_hwndInfoParent, ID_INFO_ARTWORK);
-                        if (hArtCtl) InvalidateRect(hArtCtl, NULL, TRUE);
+                        HBITMAP hNewArt = DecodeImageToThumb(imgData.data(), (DWORD)imgData.size(), 220);
+                        if (hNewArt) SendMessage(g_hwndInfoParent, WM_APP + 10, (WPARAM)hNewArt, 0);
                     }
                     SetDlgItemText(hwnd, ID_DCG_STATUS, L"Tags + artwork applied. Click Save Tags to write.");
                 } else {
@@ -7524,7 +9309,7 @@ static LRESULT CALLBACK DiscogsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (sel2 >= 0 && sel2 < (int)g_dcgResults.size() && g_dcgResults[sel2].coverUrl[0]) {
                     SetDlgItemText(hwnd, ID_DCG_STATUS, L"Loading preview...");
                     std::vector<BYTE> img = HttpGetBinary(g_dcgResults[sel2].coverUrl);
-                    if (!img.empty() && img.size() > 100) {
+                    if (LooksLikeImage(img)) {
                         g_dcgPreviewBmp = DecodeImageToThumb(img.data(), (DWORD)img.size(), 120);
                         // Store image bytes so Apply Tags can embed them
                         FreeArtBytes();
@@ -7644,8 +9429,22 @@ static LRESULT CALLBACK DiscogsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
 static void OpenDiscogsDialog(HWND hwndInfoParent, const wchar_t* filename)
 {
-    if (g_hwndDiscogs && IsWindow(g_hwndDiscogs)) { SetForegroundWindow(g_hwndDiscogs); return; }
+    bool reuse = (g_hwndDiscogs && IsWindow(g_hwndDiscogs));
+    // The Discogs window outlives the Info dialog it was opened from: always re-target Apply
+    // at the current Info dialog, and re-fill the fields only when it is a different one
+    // (so search terms edited in the same Info dialog are kept).
+    bool newParent = (g_hwndInfoParent != hwndInfoParent);
     g_hwndInfoParent = hwndInfoParent;
+    // Auto-fill artist/title from filename
+    auto prefill = [&]() {
+        if (filename && filename[0]) {
+            wchar_t artist[256] = {}, title[256] = {};
+            ParseFilename(Filename(filename), artist, 256, title, 256);
+            SetDlgItemText(g_hwndDiscogs, ID_DCG_ARTIST, artist);
+            SetDlgItemText(g_hwndDiscogs, ID_DCG_TITLE, title);
+        }
+    };
+    if (reuse) { if (newParent) prefill(); SetForegroundWindow(g_hwndDiscogs); return; }
     HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(g_hwnd, GWLP_HINSTANCE);
     static const wchar_t DCG_CLASS[] = L"BillyDiscogsWnd";
     static bool dcgReg = false;
@@ -7666,13 +9465,7 @@ static void OpenDiscogsDialog(HWND hwndInfoParent, const wchar_t* filename)
         pr.left + (pr.right - pr.left - dw) / 2,
         pr.top + (pr.bottom - pr.top - dh) / 2,
         dw, dh, SWP_NOZORDER);
-    // Auto-fill artist/title from filename
-    if (filename && filename[0]) {
-        wchar_t artist[256] = {}, title[256] = {};
-        ParseFilename(Filename(filename), artist, 256, title, 256);
-        SetDlgItemText(g_hwndDiscogs, ID_DCG_ARTIST, artist);
-        SetDlgItemText(g_hwndDiscogs, ID_DCG_TITLE, title);
-    }
+    prefill();
 }
 
 // ============================================================
@@ -7708,13 +9501,13 @@ static void LoadRadioFavs()
         while (len > 0 && (line[len-1] == L'\r' || line[len-1] == L'\n')) line[--len] = 0;
         if (len == 0) continue;
         // Format: name|url|uuid
-        wchar_t* p1 = wcschr(line, L'|');
-        if (!p1) continue;
-        *p1 = 0; wchar_t* p2 = wcschr(p1 + 1, L'|');
+        // Split from the right: url and uuid never contain '|', but a station name can.
+        wchar_t* p2 = wcsrchr(line, L'|');
+        if (!p2) continue;
+        *p2 = 0; wchar_t* p1 = wcsrchr(line, L'|');
         RadioFav rf;
-        rf.name = line;
-        if (p2) { *p2 = 0; rf.url = p1 + 1; rf.uuid = p2 + 1; }
-        else { rf.url = p1 + 1; }
+        if (p1) { *p1 = 0; rf.name = line; rf.url = p1 + 1; rf.uuid = p2 + 1; }
+        else { rf.name = line; rf.url = p2 + 1; }   // legacy name|url form
         g_radioFavs.push_back(rf);
     }
     fclose(f);
@@ -7802,21 +9595,20 @@ static void RadioSearch(const wchar_t* query, const wchar_t* genre, HWND hStatus
     std::string encQuery = UrlEncode(query && query[0] ? query : L"");
     std::string encGenre = UrlEncode(genre && genre[0] ? genre : L"");
 
-    wchar_t path[1024];
-    wchar_t wq[512] = {}, wg[256] = {};
-    MultiByteToWideChar(CP_UTF8, 0, encQuery.c_str(), -1, wq, 512);
-    MultiByteToWideChar(CP_UTF8, 0, encGenre.c_str(), -1, wg, 256);
-
-    if (wq[0] && wg[0])
-        swprintf_s(path, L"/json/stations/search?name=%s&tag=%s&limit=50&order=votes&reverse=true", wq, wg);
-    else if (wq[0])
-        swprintf_s(path, L"/json/stations/search?name=%s&limit=50&order=votes&reverse=true", wq);
-    else if (wg[0])
-        swprintf_s(path, L"/json/stations/search?tag=%s&limit=50&order=votes&reverse=true", wg);
+    // The URL-encoded text is pure ASCII but can be several times longer than the input
+    // (up to 9 chars per character), so build the path in strings instead of fixed buffers.
+    std::wstring wq(encQuery.begin(), encQuery.end()), wg(encGenre.begin(), encGenre.end());
+    std::wstring path;
+    if (!wq.empty() && !wg.empty())
+        path = L"/json/stations/search?name=" + wq + L"&tag=" + wg + L"&limit=50&order=votes&reverse=true";
+    else if (!wq.empty())
+        path = L"/json/stations/search?name=" + wq + L"&limit=50&order=votes&reverse=true";
+    else if (!wg.empty())
+        path = L"/json/stations/search?tag=" + wg + L"&limit=50&order=votes&reverse=true";
     else
-        swprintf_s(path, L"/json/stations/topvote?limit=50");
+        path = L"/json/stations/topvote?limit=50";
 
-    std::string resp = RadioHttpGet(path);
+    std::string resp = RadioHttpGet(path.c_str());
     if (resp.empty()) {
         if (hStatus) SetWindowText(hStatus, L"Failed to connect. Try again.");
         return;
@@ -7887,18 +9679,20 @@ static HANDLE g_radioConnThread = NULL;
 static DWORD WINAPI RadioConnectThread(LPVOID param)
 {
     RadioConnectData* d = (RadioConnectData*)param;
-    // Register click on background thread (was blocking UI)
-    if (!d->uuid8.empty()) {
-        wchar_t uuidW[64] = {};
-        MultiByteToWideChar(CP_UTF8, 0, d->uuid8.c_str(), -1, uuidW, 64);
-        wchar_t path[256]; swprintf_s(path, L"/json/url/%s", uuidW);
-        RadioHttpGet(path);
-    }
     // Set a connection timeout so dead streams don't hang forever
     BASS_SetConfig(BASS_CONFIG_NET_TIMEOUT, 10000);
     HSTREAM stream = BASS_StreamCreateURL(d->url8.c_str(), 0,
         BASS_SAMPLE_FLOAT, NULL, NULL);
     PostMessage(d->hwnd, WM_RADIO_CONNECTED, (WPARAM)stream, (LPARAM)d->gen);
+    // Register click on background thread, after the stream is handed over so the
+    // (possibly slow or unreachable) API never delays playback. uuid8 includes the
+    // NUL from the resize, so test the first character: favorites may have no uuid.
+    if (d->uuid8.c_str()[0]) {
+        wchar_t uuidW[64] = {};
+        MultiByteToWideChar(CP_UTF8, 0, d->uuid8.c_str(), -1, uuidW, 64);
+        wchar_t path[256]; swprintf_s(path, L"/json/url/%s", uuidW);
+        RadioHttpGet(path);
+    }
     delete d;
     return 0;
 }
@@ -7909,9 +9703,10 @@ static DWORD WINAPI RadioConnectThread(LPVOID param)
 static void RadioConnectAsync(const wchar_t* url)
 {
     RadioConnectData* d = new RadioConnectData();
-    int uLen = WideCharToMultiByte(CP_UTF8, 0, url, -1, NULL, 0, NULL, NULL);
+    std::wstring connUrl = SetsUrlCurrentToken(url);   // saved Sets.LIVE links get the current token; stored URLs stay untouched
+    int uLen = WideCharToMultiByte(CP_UTF8, 0, connUrl.c_str(), -1, NULL, 0, NULL, NULL);
     d->url8.resize(uLen, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, url, -1, &d->url8[0], uLen, NULL, NULL);
+    WideCharToMultiByte(CP_UTF8, 0, connUrl.c_str(), -1, &d->url8[0], uLen, NULL, NULL);
     d->hwnd = g_hwnd;
     d->gen = InterlockedIncrement(&g_radioConnGen);
     if (g_radioConnThread) { CloseHandle(g_radioConnThread); g_radioConnThread = NULL; }
@@ -7921,10 +9716,11 @@ static void RadioConnectAsync(const wchar_t* url)
 
 // Next/Prev while radio plays: no queue exists, so step through the saved
 // radio favorites instead (media keys / touchpad gestures / SMTC included).
-static void RadioPlayFavOffset(int dir)
+static bool RadioPlayFavOffset(int dir)
 {
+    for (const auto& t : g_playlist) if (_wcsicmp(t.path, g_radioReconnUrl) != 0) return false;   // mixed list: let Next/Prev walk the playlist
     LoadRadioFavs();
-    if (g_radioFavs.empty()) return;
+    if (g_radioFavs.empty()) return true;
     // Find the current station among favorites BEFORE StopAudio clears the URL
     int cur = -1;
     for (int i = 0; i < (int)g_radioFavs.size(); i++)
@@ -7950,11 +9746,13 @@ static void RadioPlayFavOffset(int dir)
         SendMessage(hListBox, LB_SETCURSEL, 0, 0);
     }
     g_currentIndex = 0;
+    NowPlayingSetFromRow(0);   // the station is what plays now (no PlayIndex here)
     wchar_t title[512];
     _snwprintf_s(title, _countof(title), _TRUNCATE, L"%s (connecting...) - BillyPro", rf.name.c_str());
     SetWindowText(g_hwnd, title);
     UpdateStatusBar();
     RadioConnectAsync(rf.url.c_str());
+    return true;
 }
 
 static int RadioGetReconnDelay()
@@ -8024,8 +9822,12 @@ static void RadioOnConnected(HSTREAM stream, LONG gen)
         g_radioStationName[0] = L'\0';
         g_radioNowPlaying[0] = L'\0';
         currentStream = stream;
+        // Pitch needs the native rate (ApplyPitch bails out without it), and the time
+        // displays already divide by the pitch ratio for currentStream.
+        { BASS_CHANNELINFO ci = {}; if (BASS_ChannelGetInfo(stream, &ci)) { g_masterFreq = ci.freq; g_masterChans = ci.chans; } }
         BASS_ChannelSetAttribute(currentStream, BASS_ATTRIB_VOL, currentVolume);
         ApplyDSP();
+        ApplyPitch();
         BASS_ChannelSetSync(currentStream, BASS_SYNC_END, 0, EndSyncProc, g_hwnd);
         BASS_ChannelPlay(currentStream, FALSE);
         SetTimer(g_hwnd, IDT_PLAYBACK, 16, NULL);
@@ -8105,6 +9907,7 @@ static void RadioPlayStation(int idx)
         SendMessage(hListBox, LB_SETCURSEL, 0, 0);
     }
     g_currentIndex = 0;
+    NowPlayingSetFromRow(0);   // the station is what plays now (no PlayIndex here)
     wchar_t title[512];
     _snwprintf_s(title, _countof(title), _TRUNCATE, L"%s (connecting...) - BillyPro", rs.name);
     SetWindowText(g_hwnd, title);
@@ -8137,6 +9940,7 @@ static LRESULT CALLBACK RadioEditSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPA
             SendMessage(hwnd, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
             int len = (int)wcslen(txt);
             int pos = (int)selStart;
+            if (pos > len) pos = len;   // txt holds at most 511 chars; the caret offset refers to the full text
             if (wParam == VK_DELETE) {
                 int e = pos;
                 while (e < len && txt[e] == L' ') e++;
@@ -8178,6 +9982,7 @@ static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
             58, y, 200, 22, hwnd, (HMENU)ID_RADIO_QUERY, hInst, NULL);
         SendMessage(hQuery, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessage(hQuery, EM_SETLIMITTEXT, 255, 0);   // matches the 256-char query buffer
         HWND hGLbl = CreateWindow(L"STATIC", L"Genre:",
             WS_CHILD | WS_VISIBLE, 264, y + 2, 42, 16, hwnd, (HMENU)IDC_STATIC, hInst, NULL);
         SendMessage(hGLbl, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
@@ -8185,6 +9990,7 @@ static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
             308, y, 160, 22, hwnd, (HMENU)ID_RADIO_GENRE, hInst, NULL);
         SendMessage(hGenre, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        SendMessage(hGenre, EM_SETLIMITTEXT, 127, 0);   // matches the 128-char genre buffer
         // Subclass both edit fields for Ctrl+A, Ctrl+Backspace, Ctrl+Delete, Enter
         g_OldRadioEditProc = (WNDPROC)SetWindowLongPtr(hQuery, GWLP_WNDPROC, (LONG_PTR)RadioEditSubProc);
         SetWindowLongPtr(hGenre, GWLP_WNDPROC, (LONG_PTR)RadioEditSubProc);
@@ -8204,7 +10010,7 @@ static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 {L"Classical", L"classical"},  {L"Hip-Hop", L"hip hop"},  {L"Lounge", L"lounge"},
                 {L"News", L"news"},  {L"Talk", L"talk"},  {L"80s", L"80s"},
             };
-            HFONT hSmall = CreateFont(-11, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+            static HFONT hSmall = CreateFont(-11, 0, 0, 0, FW_NORMAL, 0, 0, 0,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
             int bx = 8, bw = 56, bh2 = 20, gap = 2;
@@ -8216,7 +10022,7 @@ static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 SendMessage(hPre, WM_SETFONT, (WPARAM)hSmall, TRUE);
                 bx += bw + gap;
             }
-            // Don't delete hSmall — it's used by the buttons for their lifetime
+            // hSmall is created once and shared by every open of the dialog; it lives for the process
             y += bh2 + 4;
         }
 
@@ -8253,7 +10059,7 @@ static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             WS_CHILD | WS_VISIBLE | SS_CENTER | SS_NOTIFY,
             8, y, cw - 16, 14, hwnd, (HMENU)499, hInst, NULL);
         {
-            HFONT hSmallF = CreateFont(-11, 0, 0, 0, FW_NORMAL, 0, TRUE/*underline*/, 0,
+            static HFONT hSmallF = CreateFont(-11, 0, 0, 0, FW_NORMAL, 0, TRUE/*underline*/, 0,
                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
             SendMessage(hCredit, WM_SETFONT, (WPARAM)hSmallF, TRUE);
@@ -8314,6 +10120,7 @@ static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 int pi = cmd - IDC_RADIO_PRESET_BASE;
                 if (pi == 0) {
                     // Favorites
+                    KillTimer(hwnd, IDT_RADIO_DEBOUNCE);   // a pending auto-search would replace the favorites
                     g_radioShowingFavs = true;
                     LoadRadioFavs();
                     g_radioResults.clear();
@@ -8345,7 +10152,12 @@ static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             }
         }
         switch (LOWORD(wParam)) {
+        case IDOK:
+            // IsDialogMessage turns Enter in the edits into IDOK; Enter in the results list must not re-search
+            if (GetFocus() == GetDlgItem(hwnd, ID_RADIO_LIST)) break;
+            // fall through: Enter in the edits = Search
         case ID_RADIO_SEARCH: {
+            KillTimer(hwnd, IDT_RADIO_DEBOUNCE);   // explicit search supersedes the pending auto-search
             g_radioShowingFavs = false;
             wchar_t query[256] = {}, genre[128] = {};
             GetDlgItemText(hwnd, ID_RADIO_QUERY, query, 256);
@@ -8372,7 +10184,8 @@ static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             break;
         }
         case ID_RADIO_STOP:
-            if (g_radioPlaying) {
+            // Also cancel a first connect still in flight (g_radioPlaying is false until it completes)
+            if (g_radioPlaying || (!currentStream && g_radioReconnUrl[0])) {
                 StopAudio();
                 SetDlgItemText(hwnd, ID_RADIO_STATUS, L"Stopped.");
             }
@@ -8388,6 +10201,7 @@ static LRESULT CALLBACK RadioWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
                 RadioStation& rs = g_radioResults[sel];
                 if (!IsRadioFav(rs.url)) {
                     RadioFav rf; rf.name = rs.name; rf.url = rs.url; rf.uuid = rs.uuid;
+                    for (auto& ch : rf.name) if (ch == L'\r' || ch == L'\n') ch = L' ';   // one favorite per line in the file
                     g_radioFavs.push_back(rf);
                     SaveRadioFavs();
                     // Update display to show star
@@ -8595,10 +10409,13 @@ static std::wstring SetsStreamUrl(const std::wstring& id)
 {
     wchar_t host[128]; SetsHost(host, 128);
     std::string enc = UrlEncode(id.c_str());
-    wchar_t wenc[1024] = {};
-    MultiByteToWideChar(CP_UTF8, 0, enc.c_str(), -1, wenc, 1024);
-    wchar_t url[1400];
-    swprintf_s(url, L"https://%s/api/stream.php?id=%s&token=%s", host, wenc, g_setsToken);
+    // enc is pure ASCII; a std::wstring has no length limit (fixed buffers overflowed on long encoded paths)
+    std::wstring url = L"https://";
+    url += host;
+    url += L"/api/stream.php?id=";
+    url.append(enc.begin(), enc.end());
+    url += L"&token=";
+    url += g_setsToken;
     return url;
 }
 
@@ -8606,12 +10423,10 @@ static std::wstring SetsStreamUrl(const std::wstring& id)
 static int SetsLoadPath(const wchar_t* relPath)
 {
     std::string enc = UrlEncode(relPath ? relPath : L"");
-    wchar_t wenc[1024] = {};
-    MultiByteToWideChar(CP_UTF8, 0, enc.c_str(), -1, wenc, 1024);
-    wchar_t pq[1100];
-    swprintf_s(pq, L"/api/list.php?path=%s", wenc);
+    std::wstring pq = L"/api/list.php?path=";
+    pq.append(enc.begin(), enc.end());   // enc is pure ASCII
     int status = 0;
-    std::string resp = SetsHttpGet(pq, &status);
+    std::string resp = SetsHttpGet(pq.c_str(), &status);
     if (status != 200) {
         // Keep a snippet of the body so the UI can show WHY it failed
         // (nginx HTML 404 vs. a PHP JSON error tells us where to look).
@@ -8687,7 +10502,8 @@ static int SetsEntryIndex(int listRow)
     return listRow;
 }
 
-static void SetsRefresh(HWND hwnd)
+// Returns true when the folder listing was loaded (false = list left unchanged)
+static bool SetsRefresh(HWND hwnd)
 {
     HWND hList = GetDlgItem(hwnd, ID_SETS_LIST);
     SetDlgItemText(hwnd, ID_SETS_STATUS, L"Loading...");
@@ -8714,6 +10530,7 @@ static void SetsRefresh(HWND hwnd)
             g_setsErrDetail.empty() ? L"(no response body)" : g_setsErrDetail.c_str());
         SetDlgItemText(hwnd, ID_SETS_STATUS, s);
     }
+    return st == 200;
 }
 
 static void SetsNavigate(HWND hwnd, int listRow)
@@ -8721,19 +10538,28 @@ static void SetsNavigate(HWND hwnd, int listRow)
     int ei = SetsEntryIndex(listRow);
     if (ei == -2) {
         // Go up one level
+        // (a failed load leaves the old listing on screen, so the path must go back too)
         std::wstring p = g_setsCurPath;
         size_t sl = p.find_last_of(L'/');
         g_setsCurPath = (sl == std::wstring::npos) ? L"" : p.substr(0, sl);
-        SetsRefresh(hwnd);
+        if (!SetsRefresh(hwnd)) g_setsCurPath = p;
         return;
     }
     if (ei < 0 || ei >= (int)g_setsEntries.size()) return;
     SetsEntry& e = g_setsEntries[ei];
     if (e.isDir) {
         // Dirs carry only a name; build the new relative path from it
-        g_setsCurPath = g_setsCurPath.empty() ? e.name : (g_setsCurPath + L"/" + e.name);
-        SetsRefresh(hwnd);
+        std::wstring prev = g_setsCurPath;
+        g_setsCurPath = prev.empty() ? e.name : (prev + L"/" + e.name);
+        if (!SetsRefresh(hwnd)) g_setsCurPath = prev;
     } else {
+        // Leave the media browser first: its stale items would otherwise keep
+        // handling clicks on the Sets tracks that replace the list below
+        if (g_browserActive || g_mediaActive || g_browserReturn) {
+            g_mediaActive = g_browserActive = g_browserReturn = false;
+            g_browserItems.clear();   // (ClearPlaylist below also drops the saved views)
+            if (hMediaBtn) InvalidateRect(hMediaBtn, NULL, TRUE);
+        }
         // Build a playlist from all files in this folder, play the clicked one
         ClearPlaylist();
         int playIdx = -1;
@@ -8756,7 +10582,8 @@ static void SetsNavigate(HWND hwnd, int listRow)
         g_setsReturnActive = true;
         g_setsReturnPath = g_setsCurPath;
         if (g_hwnd) LayoutControls(g_hwnd);
-        if (playIdx >= 0) PlayIndex(playIdx);
+        // Fresh list — always reveal the chosen entry
+        if (playIdx >= 0) { PlayIndex(playIdx); GoToPlayingTrack(); }
         SetDlgItemText(hwnd, ID_SETS_STATUS, L"Streaming — you can keep browsing.");
     }
 }
@@ -8805,19 +10632,26 @@ static DWORD WINAPI SetsDlThread(LPVOID param)
                         std::vector<char> buf(65536);
                         ULONGLONG got = 0; DWORD avail = 0; int lastPct = -1;
                         ok = true;
-                        while (WinHttpQueryDataAvailable(hR, &avail) && avail > 0) {
+                        for (;;) {
+                            // A failed query/read is an interrupted transfer, not the end of the file
+                            if (!WinHttpQueryDataAvailable(hR, &avail)) { ok = false; break; }
+                            if (avail == 0) break;
                             if (avail > buf.size()) buf.resize(avail);
                             DWORD read = 0;
-                            if (!WinHttpReadData(hR, buf.data(), avail, &read) || read == 0) break;
+                            if (!WinHttpReadData(hR, buf.data(), avail, &read)) { ok = false; break; }
+                            if (read == 0) break;
                             DWORD wr = 0;
                             if (!WriteFile(hf, buf.data(), read, &wr, NULL) || wr != read) { ok = false; break; }
                             got += read;
                             if (total > 0) {
                                 int pct = (int)(got * 100 / total);
                                 if (pct != lastPct) { lastPct = pct;
-                                    PostMessage(d->hwnd, WM_SETS_DLPROGRESS, (WPARAM)pct, 0); }
+                                    // d->hwnd may be gone (Sets dialog closed): report to the main window
+                                    PostMessage(IsWindow(d->hwnd) ? d->hwnd : g_hwnd, WM_SETS_DLPROGRESS, (WPARAM)pct, 0); }
                             }
                         }
+                        // total is a 32-bit Content-Length: only a shortfall is trustworthy
+                        if (ok && total > 0 && got < total) ok = false;
                         CloseHandle(hf);
                         if (!ok) DeleteFile(d->dest.c_str());
                     }
@@ -8828,7 +10662,7 @@ static DWORD WINAPI SetsDlThread(LPVOID param)
         }
         WinHttpCloseHandle(hS);
     }
-    if (IsWindow(d->hwnd)) PostMessage(d->hwnd, WM_SETS_DLDONE, ok ? 1 : 0, 0);
+    PostMessage(IsWindow(d->hwnd) ? d->hwnd : g_hwnd, WM_SETS_DLDONE, ok ? 1 : 0, 0);
     g_setsDlActive = false;
     delete d;
     return 0;
@@ -8848,10 +10682,24 @@ static void SetsDlStatus(HWND target, const wchar_t* text)
 static void SetsDownloadUrl(HWND target, const wchar_t* streamUrl, const wchar_t* nameIn)
 {
     if (g_setsDlActive) { SetsDlStatus(target, L"A Sets.LIVE download is already in progress."); return; }
-    // Strip any ★ / ▶ prefix from the display name
-    const wchar_t* name = nameIn;
-    if (name && (name[0] == L'★' || name[0] == L'▶') && name[1] == L' ') name += 2;
-    if (!name || !name[0]) name = L"download.mp3";
+    // Local, sanitised copy of the name made BEFORE the folder picker (its message pump can
+    // free the container nameIn points into). The name comes from the server / playlist text:
+    // strip path separators and characters Windows can't use in a file name (':' would
+    // otherwise create an NTFS alternate data stream, '..\' would escape the folder).
+    wchar_t safe[MAX_PATH];
+    {
+        const wchar_t* n = nameIn ? nameIn : L"";
+        // Strip any ★ / ▶ prefix from the display name
+        if ((n[0] == L'★' || n[0] == L'▶') && n[1] == L' ') n += 2;
+        wcsncpy_s(safe, n, _TRUNCATE);
+        for (wchar_t* q = safe; *q; q++)
+            if (*q < 0x20 || wcschr(L"\\/:*?\"<>|", *q)) *q = L'_';
+        size_t l = wcslen(safe);
+        while (l > 0 && (safe[l - 1] == L' ' || safe[l - 1] == L'.')) safe[--l] = 0;
+        if (!safe[0]) wcsncpy_s(safe, L"download.mp3", _TRUNCATE);
+    }
+    const wchar_t* name = safe;
+    std::wstring url(streamUrl ? streamUrl : L"");
     // Ask for a folder the first time; remember it in the INI afterwards
     if (!g_setsDownloadDir[0] || GetFileAttributesW(g_setsDownloadDir) == INVALID_FILE_ATTRIBUTES) {
         wchar_t folder[MAX_PATH] = {};
@@ -8859,6 +10707,8 @@ static void SetsDownloadUrl(HWND target, const wchar_t* streamUrl, const wchar_t
             return;
         wcsncpy_s(g_setsDownloadDir, folder, _TRUNCATE);
         SaveSettings();
+        // The picker pumps messages: another download may have started meanwhile
+        if (g_setsDlActive) { SetsDlStatus(target, L"A Sets.LIVE download is already in progress."); return; }
     }
     // _snwprintf_s(_TRUNCATE) never aborts on overflow (plain swprintf_s does);
     // dest is oversized so a long folder+name won't be clipped in practice.
@@ -8874,7 +10724,7 @@ static void SetsDownloadUrl(HWND target, const wchar_t* streamUrl, const wchar_t
         }
     }
     SetsDlData* d = new SetsDlData();
-    d->url = streamUrl;
+    d->url = SetsUrlCurrentToken(url.c_str());   // saved link may carry an old token
     d->dest = dest;
     d->hwnd = target;
     wcsncpy_s(g_setsDlName, name, _TRUNCATE);
@@ -8944,6 +10794,7 @@ static LRESULT CALLBACK SetsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 if (sel >= 0) SetsNavigate(hwnd, sel);
             }
             break;
+        case IDOK:   // Enter via IsDialogMessage (no registered default id)
         case ID_SETS_PLAY: {
             int sel = (int)SendMessage(GetDlgItem(hwnd, ID_SETS_LIST), LB_GETCURSEL, 0, 0);
             if (sel >= 0) SetsNavigate(hwnd, sel);
@@ -8951,9 +10802,10 @@ static LRESULT CALLBACK SetsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         }
         case ID_SETS_BACK:
             if (!g_setsCurPath.empty()) {
-                size_t sl = g_setsCurPath.find_last_of(L'/');
-                g_setsCurPath = (sl == std::wstring::npos) ? L"" : g_setsCurPath.substr(0, sl);
-                SetsRefresh(hwnd);
+                std::wstring prev = g_setsCurPath;
+                size_t sl = prev.find_last_of(L'/');
+                g_setsCurPath = (sl == std::wstring::npos) ? L"" : prev.substr(0, sl);
+                if (!SetsRefresh(hwnd)) g_setsCurPath = prev;
             }
             break;
         case ID_SETS_REFRESH:
@@ -8968,12 +10820,19 @@ static LRESULT CALLBACK SetsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_CONTEXTMENU: {
         HWND hList = GetDlgItem(hwnd, ID_SETS_LIST);
         if ((HWND)wParam != hList) break;
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        if (pt.x == -1 && pt.y == -1) { RECT r; GetWindowRect(hList, &r); pt.x = r.left + 20; pt.y = r.top + 20; }
+        else {
+            // A plain listbox doesn't select on right-click: pick the row under the cursor
+            POINT c = pt; ScreenToClient(hList, &c);
+            LRESULT hit = SendMessage(hList, LB_ITEMFROMPOINT, 0, MAKELPARAM(c.x, c.y));
+            if (HIWORD(hit)) break;
+            SendMessage(hList, LB_SETCURSEL, LOWORD(hit), 0);
+        }
         int sel = (int)SendMessage(hList, LB_GETCURSEL, 0, 0);
         int ei = SetsEntryIndex(sel);
         if (ei < 0 || ei >= (int)g_setsEntries.size()) break;
         SetsEntry& e = g_setsEntries[ei];
-        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        if (pt.x == -1 && pt.y == -1) { RECT r; GetWindowRect(hList, &r); pt.x = r.left + 20; pt.y = r.top + 20; }
         HMENU hm = CreatePopupMenu();
         AppendMenu(hm, MF_STRING, 1, e.isDir ? L"Open" : L"Play");
         if (!e.isDir) AppendMenu(hm, MF_STRING, 2, L"Download...");
@@ -8990,8 +10849,8 @@ static LRESULT CALLBACK SetsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     }
     case WM_SETS_DLDONE: {
         wchar_t s[400];
-        if (wParam) swprintf_s(s, L"✓ Downloaded “%s” to %s", g_setsDlName, g_setsDownloadDir);
-        else        swprintf_s(s, L"✗ Download failed. Check the folder / connection.");
+        if (wParam) _snwprintf_s(s, _countof(s), _TRUNCATE, L"✓ Downloaded “%s” to %s", g_setsDlName, g_setsDownloadDir);
+        else        _snwprintf_s(s, _countof(s), _TRUNCATE, L"✗ Download failed. Check the folder / connection.");
         SetDlgItemText(hwnd, ID_SETS_STATUS, s);
         return 0;
     }
@@ -9036,10 +10895,12 @@ static void OpenSetsLiveDialog(const wchar_t* startPath = L"")
         }
         return;
     }
+    std::wstring prevSetsPath = g_setsCurPath;
     g_setsCurPath = startPath ? startPath : L"";   // WM_CREATE opens at this path
     if (g_hwndSets && IsWindow(g_hwndSets)) {
         SetForegroundWindow(g_hwndSets);
-        SetsRefresh(g_hwndSets);
+        // A failed load leaves the old listing on screen: keep the path in step with it
+        if (!SetsRefresh(g_hwndSets)) g_setsCurPath = prevSetsPath;
         return;
     }
     HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(g_hwnd, GWLP_HINSTANCE);
@@ -9063,6 +10924,9 @@ static void OpenSetsLiveDialog(const wchar_t* startPath = L"")
         dw, dh, SWP_NOZORDER);
 }
 
+// Free the text MenuInitOwnerDraw stored in an owner-draw item's dwItemData (call before DeleteMenu)
+static void MenuFreeItemText(HMENU hm, UINT item, BOOL byPos) { MENUITEMINFO mii = { sizeof(mii), MIIM_FTYPE | MIIM_DATA }; if (GetMenuItemInfo(hm, item, byPos, &mii) && (mii.fType & MFT_OWNERDRAW) && mii.dwItemData) delete[] (wchar_t*)mii.dwItemData; }
+
 // Add/remove the "Sets.LIVE" item in the Library menu to match the option
 static void UpdateSetsLibMenu()
 {
@@ -9076,6 +10940,7 @@ static void UpdateSetsLibMenu()
             MF_BYPOSITION | MF_STRING, IDM_LIB_SETSLIVE, L"Sets.LIVE");
         if (g_darkMode) MenuInitOwnerDraw(g_hLibMenu);
     } else if (!g_setsEnabled && present) {
+        MenuFreeItemText(g_hLibMenu, IDM_LIB_SETSLIVE, FALSE);
         DeleteMenu(g_hLibMenu, IDM_LIB_SETSLIVE, MF_BYCOMMAND);
     }
 }
@@ -9139,21 +11004,24 @@ static LRESULT CALLBACK StreamDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     L"Open Stream Link", MB_ICONWARNING);
                 break;
             }
-            // If a library view (Favorites / playlist / history) is showing,
-            // leave it first — otherwise the stream would be appended into the
-            // view's temporary playlist, pollute it, and vanish when the view
-            // closes. The stream belongs to the real playlist.
-            LibRestorePlaylist();
+            // If a view (Favorites / playlist / history / media browser) is
+            // showing, leave every view first — otherwise the stream would be
+            // appended into a view's temporary list, pollute it, and vanish when
+            // the view closes. The stream belongs to the real playlist.
+            ViewReturnToBase();
             Track t = {};
             wcsncpy_s(t.path, s, _TRUNCATE);
             UrlToDisplayName(s, t.display, _countof(t.display));
             g_playlist.push_back(t);
+            if (!g_unsortedPlaylist.empty()) g_unsortedPlaylist.push_back(t);   // keep the sort snapshot in sync (see AddTrack)
             if (hListBox && !g_browserActive)
                 SendMessage(hListBox, LB_ADDSTRING, 0, (LPARAM)t.display);
             RebuildShuffleOrder();
             int idx = (int)g_playlist.size() - 1;
             DestroyWindow(hwnd);
             PlayIndex(idx);
+            // The stream was appended as the LAST row — reveal it
+            GoToPlayingTrack();
             break;
         }
         case ID_STREAM_CANCEL:
@@ -9327,6 +11195,13 @@ static LRESULT CALLBACK NamePromptProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     const wchar_t* oldExt = wcsrchr(oldArt, L'.');
                     if (oldExt) wcscat_s(newArt, oldExt);
                     MoveFileW(oldArt, newArt);
+                }
+                // The open .bpp view and any stacked .bpp frame follow the file
+                {
+                    const std::wstring oldPath = g_bppPlaylists[idx].filePath;
+                    if (_wcsicmp(g_libActivePlPath.c_str(), oldPath.c_str()) == 0) g_libActivePlPath = path;
+                    for (auto& vf : g_viewStack)
+                        if (_wcsicmp(vf.bppPath.c_str(), oldPath.c_str()) == 0) vf.bppPath = path;
                 }
                 // Keep this playlist's position in the custom order
                 g_bppPlaylists[idx].name = s;
@@ -9759,6 +11634,7 @@ static std::string ShazRecognize(const std::vector<uint8_t>& sig, int numSamples
 // --- Recognition state + capture ---
 static HWND     g_hwndShazam = NULL;
 static HDSP     g_shazDsp = 0;
+static HSTREAM  g_shazStream = 0;         // stream the capture DSP was set on (it dies with that stream)
 static std::vector<float> g_shazBuf;      // native-rate mono capture
 static volatile LONG g_shazPos = 0;
 static int      g_shazNeeded = 0;         // native samples to capture
@@ -9766,6 +11642,7 @@ static int      g_shazNativeRate = 44100;
 static int      g_shazNativeChans = 2;
 static volatile bool g_shazCapturing = false;
 static HANDLE   g_shazThread = NULL;
+static volatile LONG g_shazGen = 0;       // capture session id: a worker that outlives its dialog must not post into the next one
 static wchar_t  g_shazTitle[256] = L"";
 static wchar_t  g_shazArtist[256] = L"";
 static wchar_t  g_shazCoverUrl[512] = L"";
@@ -9789,13 +11666,15 @@ void CALLBACK DSP_ShazCapture(HDSP handle, DWORD channel, void* buffer, DWORD le
 }
 
 // Worker: resample -> signature -> HTTP -> parse -> notify dialog
-static DWORD WINAPI ShazWorker(LPVOID)
+static DWORD WINAPI ShazWorker(LPVOID param)
 {
+    LONG gen = (LONG)(LONG_PTR)param;
     int captured = g_shazPos;
     int rate = g_shazNativeRate;
 
-    // Anti-alias low-pass (two cascaded 2nd-order Butterworth biquads ~7.5 kHz)
-    {
+    // Anti-alias low-pass (two cascaded 2nd-order Butterworth biquads ~7.5 kHz).
+    // Only needed when decimating; for low source rates fc would sit above Nyquist and the filter would be unstable.
+    if (rate >= 16000) {
         double fc = 7500.0, fs = rate, Q = 0.7071;
         double w0 = 2.0 * 3.14159265358979323846 * fc / fs;
         double cw = cos(w0), sw = sin(w0), alpha = sw / (2.0 * Q);
@@ -9830,6 +11709,7 @@ static DWORD WINAPI ShazWorker(LPVOID)
     std::vector<uint8_t> sig = ShazMakeSignature(mono16k);
     std::string resp = ShazRecognize(sig, outLen);
 
+    if (gen != g_shazGen) return 0;   // dialog was closed (and maybe reopened) meanwhile
     g_shazTitle[0] = 0; g_shazArtist[0] = 0; g_shazCoverUrl[0] = 0;
     LRESULT outcome = -1;
     if (!resp.empty()) {
@@ -9854,13 +11734,14 @@ static DWORD WINAPI ShazWorker(LPVOID)
         }
     }
     if (g_hwndShazam && IsWindow(g_hwndShazam))
-        PostMessage(g_hwndShazam, WM_SHAZ_DONE, (WPARAM)outcome, 0);
+        PostMessage(g_hwndShazam, WM_SHAZ_DONE, (WPARAM)outcome, (LPARAM)gen);
     return 0;
 }
 
 static void ShazStartCapture()
 {
     if (g_shazCapturing) return;
+    if (g_shazDsp) { BASS_ChannelRemoveDSP(g_shazStream, g_shazDsp); g_shazDsp = 0; }
     BASS_CHANNELINFO ci = {};
     BASS_ChannelGetInfo(currentStream, &ci);
     g_shazNativeRate = ci.freq > 0 ? ci.freq : 44100;
@@ -9869,13 +11750,14 @@ static void ShazStartCapture()
     g_shazBuf.assign(g_shazNeeded, 0.0f);
     g_shazPos = 0;
     g_shazCapturing = true;
-    g_shazDsp = BASS_ChannelSetDSP(currentStream, DSP_ShazCapture, NULL, 20);
+    g_shazStream = currentStream;
+    g_shazDsp = BASS_ChannelSetDSP(g_shazStream, DSP_ShazCapture, NULL, 20);
 }
 
 static void ShazStopCapture()
 {
     g_shazCapturing = false;
-    if (g_shazDsp && currentStream) { BASS_ChannelRemoveDSP(currentStream, g_shazDsp); g_shazDsp = 0; }
+    if (g_shazDsp) { BASS_ChannelRemoveDSP(g_shazStream, g_shazDsp); g_shazDsp = 0; }   // no-op (FALSE) if that stream was already freed
 }
 
 // --- Shazam recognition history (library\shazam_history.txt) ---
@@ -9984,8 +11866,14 @@ static void ShazAppendHistory(const wchar_t* artist, const wchar_t* title, const
     // Skip if identical to the most recent entry (avoid duplicate spam on retry)
     if (!g_shazHistory.empty() &&
         _wcsicmp(g_shazHistory.back().title.c_str(), title) == 0 &&
-        _wcsicmp(g_shazHistory.back().artist.c_str(), artist ? artist : L"") == 0)
+        _wcsicmp(g_shazHistory.back().artist.c_str(), artist ? artist : L"") == 0) {
+        // The caller just saved this cover; nothing will reference it, so don't leave it orphaned
+        if (!artFile.empty() && artFile != g_shazHistory.back().art) {
+            wchar_t dir[MAX_PATH]; ShazGetArtDir(dir, MAX_PATH);
+            DeleteFileW((std::wstring(dir) + L"\\" + artFile).c_str());
+        }
         return;
+    }
     wchar_t path[MAX_PATH]; ShazGetHistoryPath(path, MAX_PATH);
     FILE* f = _wfopen(path, L"a,ccs=UTF-8");
     if (f) {
@@ -10011,11 +11899,13 @@ static LRESULT CALLBACK ShazamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     // Dialog phase: 0=listening 1=identifying 2=result 3=nomatch 4=error
     static int  phase = 0;
     static int  animTick = 0;
+    static LONG s_lastPos = -1;   // capture progress watchdog: stops waiting when no audio reaches the DSP
+    static int  s_stall = 0;
     switch (msg) {
     case WM_CREATE: {
         if (g_darkMode) { BOOL dk = TRUE; DwmSetWindowAttribute(hwnd, 20, &dk, sizeof(dk)); DwmSetWindowAttribute(hwnd, 19, &dk, sizeof(dk)); }
         HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(hwnd, GWLP_HINSTANCE);
-        phase = 0; animTick = 0;
+        phase = 0; animTick = 0; s_lastPos = -1; s_stall = 0;
         // Artwork placeholder (owner-draw static)
         CreateWindow(L"STATIC", NULL, WS_CHILD | WS_VISIBLE | SS_OWNERDRAW,
             20, 20, 96, 96, hwnd, (HMENU)ID_SHAZ_ARTWORK, hInst, NULL);
@@ -10066,12 +11956,31 @@ static LRESULT CALLBACK ShazamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             wchar_t s[64]; swprintf_s(s, L"Listening...  %d%%", min(100, pct));
             SetDlgItemText(hwnd, ID_SHAZ_RESULT, s);
             InvalidateRect(GetDlgItem(hwnd, ID_SHAZ_ARTWORK), NULL, FALSE);
+            // The capture DSP dies with its stream: if the playing stream changed (or the DSP never attached), stop waiting
+            bool lost = !g_shazDsp || currentStream != g_shazStream;
+            if (lost && g_shazPos < g_shazNeeded) {
+                ShazStopCapture(); KillTimer(hwnd, 1); phase = 4;
+                SetDlgItemText(hwnd, ID_SHAZ_RESULT, L"Playback changed while listening.\r\nStart recognition again.");
+                SetDlgItemText(hwnd, ID_SHAZ_RETRY, L"Try Again");
+                ShowWindow(GetDlgItem(hwnd, ID_SHAZ_RETRY), SW_SHOW);
+                InvalidateRect(GetDlgItem(hwnd, ID_SHAZ_ARTWORK), NULL, TRUE);
+                break;
+            }
             if (!g_shazCapturing || g_shazPos >= g_shazNeeded) {
                 ShazStopCapture();
                 phase = 1;
                 SetDlgItemText(hwnd, ID_SHAZ_RESULT, L"Identifying...");
                 if (g_shazThread) { CloseHandle(g_shazThread); g_shazThread = NULL; }
-                g_shazThread = CreateThread(NULL, 0, ShazWorker, NULL, 0, NULL);
+                g_shazThread = CreateThread(NULL, 0, ShazWorker, (LPVOID)(LONG_PTR)InterlockedIncrement(&g_shazGen), 0, NULL);
+            } else {
+                LONG cur = g_shazPos;
+                if (cur != s_lastPos) { s_lastPos = cur; s_stall = 0; }
+                else if (!currentStream || ++s_stall >= 50) {      // ~5 s with no audio reaching the DSP
+                    ShazStopCapture(); KillTimer(hwnd, 1); phase = 4;
+                    SetDlgItemText(hwnd, ID_SHAZ_RESULT, L"No audio captured.\r\nStart playback and try again.");
+                    SetDlgItemText(hwnd, ID_SHAZ_RETRY, L"Try Again");
+                    ShowWindow(GetDlgItem(hwnd, ID_SHAZ_RETRY), SW_SHOW);
+                }
             }
         } else if (phase == 1) {
             InvalidateRect(GetDlgItem(hwnd, ID_SHAZ_ARTWORK), NULL, FALSE);
@@ -10079,6 +11988,7 @@ static LRESULT CALLBACK ShazamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         break;
     }
     case WM_SHAZ_DONE: {
+        if (phase != 1 || (LONG)lParam != g_shazGen) break;   // stale result from an earlier session
         KillTimer(hwnd, 1);
         if (g_shazThread) { CloseHandle(g_shazThread); g_shazThread = NULL; }
         LRESULT r = (LRESULT)wParam;
@@ -10094,12 +12004,16 @@ static LRESULT CALLBACK ShazamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             ShowWindow(GetDlgItem(hwnd, ID_SHAZ_RETRY), SW_SHOW);
             // Fetch cover art, save it to disk, then record history with the filename
             std::wstring artFile;
+            // ShazAppendHistory ignores a repeat of the newest entry, so don't write a cover file nobody would reference
+            bool dup = !g_shazHistory.empty() &&
+                _wcsicmp(g_shazHistory.back().title.c_str(), g_shazTitle) == 0 &&
+                _wcsicmp(g_shazHistory.back().artist.c_str(), g_shazArtist) == 0;
             if (g_shazCoverUrl[0]) {
                 std::vector<BYTE> img = HttpGetBinary(g_shazCoverUrl);
                 if (!img.empty() && img.size() > 100) {
                     if (g_shazCoverBmp) { DeleteObject(g_shazCoverBmp); g_shazCoverBmp = NULL; }
                     g_shazCoverBmp = DecodeImageToThumb(img.data(), (DWORD)img.size(), 96);
-                    artFile = ShazSaveArt(img);
+                    if (!dup) artFile = ShazSaveArt(img);
                 }
             }
             ShazAppendHistory(g_shazArtist, g_shazTitle, artFile);
@@ -10222,10 +12136,9 @@ static LRESULT CALLBACK ShazamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 if (idx >= 0 && idx < (int)g_shazHistory.size()) {
                     std::wstring q = g_shazHistory[idx].artist + L" " + g_shazHistory[idx].title;
                     std::string enc = UrlEncode(q.c_str());
-                    wchar_t wenc[512] = {};
-                    MultiByteToWideChar(CP_UTF8, 0, enc.c_str(), -1, wenc, 512);
-                    wchar_t url[600]; swprintf_s(url, L"https://www.google.com/search?q=%s", wenc);
-                    ShellExecute(hwnd, L"open", url, NULL, NULL, SW_SHOW);
+                    std::wstring url = L"https://www.google.com/search?q=";
+                    url.append(enc.begin(), enc.end());   // enc is pure ASCII (percent-encoded)
+                    ShellExecute(hwnd, L"open", url.c_str(), NULL, NULL, SW_SHOW);
                 }
             }
             break;
@@ -10233,10 +12146,9 @@ static LRESULT CALLBACK ShazamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (g_shazTitle[0]) {
                 std::wstring q = std::wstring(g_shazArtist) + L" " + g_shazTitle;
                 std::string enc = UrlEncode(q.c_str());
-                wchar_t wenc[512] = {};
-                MultiByteToWideChar(CP_UTF8, 0, enc.c_str(), -1, wenc, 512);
-                wchar_t url[600]; swprintf_s(url, L"https://www.google.com/search?q=%s", wenc);
-                ShellExecute(hwnd, L"open", url, NULL, NULL, SW_SHOW);
+                std::wstring url = L"https://www.google.com/search?q=";
+                url.append(enc.begin(), enc.end());   // enc is pure ASCII (percent-encoded)
+                ShellExecute(hwnd, L"open", url.c_str(), NULL, NULL, SW_SHOW);
             }
             break;
         case ID_SHAZ_COPY:
@@ -10267,7 +12179,7 @@ static LRESULT CALLBACK ShazamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             }
             if (g_shazThread) { WaitForSingleObject(g_shazThread, 3000); CloseHandle(g_shazThread); g_shazThread = NULL; }
             if (g_shazCoverBmp) { DeleteObject(g_shazCoverBmp); g_shazCoverBmp = NULL; }
-            phase = 0; animTick = 0;
+            phase = 0; animTick = 0; s_lastPos = -1; s_stall = 0;
             ShowWindow(GetDlgItem(hwnd, ID_SHAZ_GOOGLE), SW_HIDE);
             ShowWindow(GetDlgItem(hwnd, ID_SHAZ_COPY), SW_HIDE);
             ShowWindow(GetDlgItem(hwnd, ID_SHAZ_RETRY), SW_HIDE);
@@ -10300,6 +12212,7 @@ static LRESULT CALLBACK ShazamWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     case WM_DESTROY:
         KillTimer(hwnd, 1);
         ShazStopCapture();
+        InterlockedIncrement(&g_shazGen);   // a worker still running must not post into a later dialog
         if (g_shazThread) { WaitForSingleObject(g_shazThread, 3000); CloseHandle(g_shazThread); g_shazThread = NULL; }
         if (g_shazCoverBmp) { DeleteObject(g_shazCoverBmp); g_shazCoverBmp = NULL; }
         ShazClearArtCache();
@@ -10351,11 +12264,13 @@ static void OpenShazamDialog(bool historyMode)
         dw, dh, SWP_NOZORDER);
 }
 
+
 static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     static HBITMAP hArt = NULL;
     static int     s_trackIdx = -1;
-    static wchar_t s_filePath[MAX_PATH] = {};
+    static wchar_t s_filePath[1024] = {};
+    static bool    s_tagsLoaded = false;   // tags were read from the file (FLAC save may then remove cleared fields)
     static bool    s_artDragging = false;
 
     switch (msg) {
@@ -10363,6 +12278,7 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         if (g_darkMode) { BOOL d2 = TRUE; DwmSetWindowAttribute(hwnd, 20, &d2, sizeof(d2)); DwmSetWindowAttribute(hwnd, 19, &d2, sizeof(d2)); }
         AudioInfoData* d = (AudioInfoData*)((CREATESTRUCT*)lParam)->lpCreateParams;
         s_trackIdx = d->trackIdx;
+        s_tagsLoaded = false;
         wcsncpy_s(s_filePath, d->path, _TRUNCATE);
         FreeArtBytes();
 
@@ -10407,14 +12323,32 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             BASS_CHANNELINFO ci = {}; BASS_ChannelGetInfo(s, &ci);
             float brate = 0; BASS_ChannelGetAttribute(s, BASS_ATTRIB_BITRATE, &brate);
             const wchar_t* fmt = L"Audio";
-            if (ci.ctype & BASS_CTYPE_STREAM_MP3)  fmt = L"MP3";
-            else if (ci.ctype & BASS_CTYPE_STREAM_OGG)  fmt = L"OGG";
-            else if (ci.ctype & BASS_CTYPE_STREAM_WAV)  fmt = L"WAV";
-            else if (ci.ctype & BASS_CTYPE_STREAM_AIFF) fmt = L"AIFF";
-            else if (ci.ctype & BASS_CTYPE_STREAM_CA)   fmt = L"AAC/M4A";
+            // ctype values are enumerations (all stream types share 0x10000), so compare exactly, not as bit flags
+            if      (ci.ctype == BASS_CTYPE_STREAM_MP3)  fmt = L"MP3";
+            else if (ci.ctype == BASS_CTYPE_STREAM_OGG)  fmt = L"OGG";
+            else if (ci.ctype == BASS_CTYPE_STREAM_AIFF) fmt = L"AIFF";
+            else if (ci.ctype == BASS_CTYPE_STREAM_CA)   fmt = L"AAC/M4A";
+            else if (ci.ctype & BASS_CTYPE_STREAM_WAV)   fmt = L"WAV";
+            else if (!infoIsUrl) {
+                // Other decoders (e.g. Media Foundation) report a generic type: use the extension
+                const wchar_t* fx = wcsrchr(s_filePath, L'.');
+                if (fx) {
+                    if      (_wcsicmp(fx, L".flac") == 0) fmt = L"FLAC";
+                    else if (_wcsicmp(fx, L".m4a") == 0)  fmt = L"M4A";
+                    else if (_wcsicmp(fx, L".aac") == 0)  fmt = L"AAC";
+                    else if (_wcsicmp(fx, L".wma") == 0)  fmt = L"WMA";
+                    else if (_wcsicmp(fx, L".opus") == 0) fmt = L"OPUS";
+                    else if (_wcsicmp(fx, L".ape") == 0)  fmt = L"APE";
+                    else if (_wcsicmp(fx, L".mp3") == 0)  fmt = L"MP3";
+                    else if (_wcsicmp(fx, L".ogg") == 0)  fmt = L"OGG";
+                }
+            }
             const wchar_t* ch = (ci.chans == 2) ? L"Stereo" : (ci.chans == 1) ? L"Mono" : L"Multi";
-            double lenS = BASS_ChannelBytes2Seconds(s, BASS_ChannelGetLength(s, BASS_POS_BYTE));
-            int mm = (int)(lenS / 60), ss = (int)lenS % 60;
+            // Streams without a known length (radio) return (QWORD)-1
+            QWORD lenB = BASS_ChannelGetLength(s, BASS_POS_BYTE);
+            double lenS = (lenB == (QWORD)-1) ? -1.0 : BASS_ChannelBytes2Seconds(s, lenB);
+            wchar_t lenTxt[24] = L"--:--";
+            if (lenS >= 0) swprintf_s(lenTxt, L"%d:%02d", (int)(lenS / 60), (int)lenS % 60);
 
             ULONGLONG fsz = 0;
             if (infoIsUrl) {
@@ -10427,11 +12361,11 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             }
 
             if (brate > 0)
-                swprintf_s(fmtInfo, L"Format: %s  %.0f kbps  %s\r\nSample Rate: %d Hz   Length: %d:%02d\r\nFile Size: %.2f MB",
-                    fmt, brate, ch, ci.freq, mm, ss, fsz / 1048576.0);
+                swprintf_s(fmtInfo, L"Format: %s  %.0f kbps  %s\r\nSample Rate: %d Hz   Length: %s\r\nFile Size: %.2f MB",
+                    fmt, brate, ch, ci.freq, lenTxt, fsz / 1048576.0);
             else
-                swprintf_s(fmtInfo, L"Format: %s  %s\r\nSample Rate: %d Hz   Length: %d:%02d\r\nFile Size: %.2f MB",
-                    fmt, ch, ci.freq, mm, ss, fsz / 1048576.0);
+                swprintf_s(fmtInfo, L"Format: %s  %s\r\nSample Rate: %d Hz   Length: %s\r\nFile Size: %.2f MB",
+                    fmt, ch, ci.freq, lenTxt, fsz / 1048576.0);
         }
         HWND hFmtEdit = CreateWindowEx(0, L"EDIT", fmtInfo,
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY,
@@ -10469,10 +12403,11 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         HWND hGenre = MakeField(L"Genre:", ID_INFO_GENRE, 22);
 
         // Populate tag fields — try ID3v2 first (what we write), fall back to ID3v1
-        if (s) {
+        // (only the BASS tag readers need an open stream; the file-based fallbacks and artwork loader do not)
+        {
             bool tagsRead = false;
             // ID3v2: parse TIT2, TPE1, TALB, TYER/TDRC, TRCK, TCON frames
-            const void* id3v2raw = BASS_ChannelGetTags(s, BASS_TAG_ID3V2);
+            const void* id3v2raw = s ? BASS_ChannelGetTags(s, BASS_TAG_ID3V2) : NULL;
             if (id3v2raw) {
                 const BYTE* data = (const BYTE*)id3v2raw;
                 if (memcmp(data, "ID3", 3) == 0) {
@@ -10517,7 +12452,7 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 }
             }
             // Fallback: Vorbis Comments via BASS_TAG_OGG (FLAC/OGG)
-            if (!tagsRead) {
+            if (!tagsRead && s) {
                 const char* ogg = BASS_ChannelGetTags(s, BASS_TAG_OGG);
                 if (ogg) {
                     while (*ogg) {
@@ -10541,7 +12476,7 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 }
             }
             // Fallback: read FLAC Vorbis Comments directly via libFLAC metadata API
-            if (!tagsRead) {
+            if (!tagsRead && !infoIsUrl) {
                 const wchar_t* fext = wcsrchr(s_filePath, L'.');
                 if (fext && _wcsicmp(fext, L".flac") == 0) {
                     int uLen = WideCharToMultiByte(CP_UTF8, 0, s_filePath, -1, NULL, 0, NULL, NULL);
@@ -10558,6 +12493,7 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                                     FLAC__StreamMetadata_VorbisComment& vc = blk->data.vorbis_comment;
                                     for (FLAC__uint32 ci = 0; ci < vc.num_comments; ci++) {
                                         const char* entry = (const char*)vc.comments[ci].entry;
+                                        if (!entry) continue;   // libFLAC represents an empty comment as NULL
                                         const char* eq = strchr(entry, '=');
                                         if (!eq) continue;
                                         int kl = (int)(eq - entry);
@@ -10571,7 +12507,8 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                                         else if (_strnicmp(entry, "DATE", kl) == 0 && kl == 4) tgt = hYear;
                                         else if (_strnicmp(entry, "TRACKNUMBER", kl) == 0 && kl == 11) tgt = hTrack;
                                         else if (_strnicmp(entry, "GENRE", kl) == 0 && kl == 5) tgt = hGenre;
-                                        if (tgt && wv[0]) { SetWindowText(tgt, wv); tagsRead = true; }
+                                        // Keep the first of repeated keys: the FLAC writer replaces the first entry, so an untouched field round-trips
+                                        if (tgt && wv[0]) { if (GetWindowTextLength(tgt) == 0) SetWindowText(tgt, wv); tagsRead = true; }
                                     }
                                     break;
                                 }
@@ -10583,7 +12520,7 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 }
             }
             // Fallback for WAV: parse RIFF chunks for "id3 " chunk containing ID3v2
-            if (!tagsRead) {
+            if (!tagsRead && !infoIsUrl) {
                 FILE* wavf = NULL;
                 _wfopen_s(&wavf, s_filePath, L"rb");
                 if (wavf) {
@@ -10642,20 +12579,22 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 }
             }
             // Fallback: ID3v1 (old fixed-length tags at end of MP3)
-            if (!tagsRead) {
+            if (!tagsRead && s) {
                 TAG_ID3* id3 = (TAG_ID3*)BASS_ChannelGetTags(s, BASS_TAG_ID3);
                 if (id3) {
-                    wchar_t w[256] = {};
-                    MultiByteToWideChar(CP_ACP, 0, id3->title, sizeof(id3->title), w, 256); SetWindowText(hTitle, w);
-                    MultiByteToWideChar(CP_ACP, 0, id3->artist, sizeof(id3->artist), w, 256); SetWindowText(hArtist, w);
-                    MultiByteToWideChar(CP_ACP, 0, id3->album, sizeof(id3->album), w, 256); SetWindowText(hAlbum, w);
-                    MultiByteToWideChar(CP_ACP, 0, id3->year, sizeof(id3->year), w, 256); SetWindowText(hYear, w);
+                    // Fixed-length fields have no terminator and an explicit source length writes none either
+                    auto setV1 = [&](HWND h, const char* src, int n) {
+                        wchar_t w[64]; int c = MultiByteToWideChar(CP_ACP, 0, src, n, w, 63);
+                        w[c > 0 ? c : 0] = 0; SetWindowText(h, w);
+                    };
+                    setV1(hTitle, id3->title, sizeof(id3->title)); setV1(hArtist, id3->artist, sizeof(id3->artist));
+                    setV1(hAlbum, id3->album, sizeof(id3->album)); setV1(hYear, id3->year, sizeof(id3->year));
                 }
             }
+            s_tagsLoaded = tagsRead;
             // Load artwork at 220x220 — try BASS ID3v2 first, then our multi-format loader
-            hArt = LoadEmbeddedArtworkSized(s, 220);
-            BASS_StreamFree(s);
-            if (!hArt) {
+            if (s) { hArt = LoadEmbeddedArtworkSized(s, 220); BASS_StreamFree(s); }
+            if (!hArt && !infoIsUrl) {
                 // Fallback: LoadThumbFromFile handles FLAC PICTURE, WAV id3 chunks, etc.
                 hArt = LoadThumbFromFile(s_filePath, 220);
             }
@@ -10805,19 +12744,33 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             GetDlgItemText(hwnd, ID_INFO_TRACK,  track,  16);
             GetDlgItemText(hwnd, ID_INFO_GENRE,  genre,  128);
             const wchar_t* ext = wcsrchr(s_filePath, L'.');
-            bool wasPlaying = (s_trackIdx >= 0 && g_currentIndex == s_trackIdx && currentStream != 0);
-            if (wasPlaying) StopAudio();
-            bool ok = false;
-            if (ext && _wcsicmp(ext, L".mp3") == 0) {
-                ok = WriteID3v2ToMP3(s_filePath, title, artist, album, year, track, genre);
-            } else if (ext && _wcsicmp(ext, L".flac") == 0) {
-                ok = WriteTagsToFLAC(s_filePath, title, artist, album, year, track, genre);
-            } else if (ext && _wcsicmp(ext, L".wav") == 0) {
-                ok = WriteID3v2ToWAV(s_filePath, title, artist, album, year, track, genre);
-            } else {
+            bool isMp3  = ext && _wcsicmp(ext, L".mp3") == 0;
+            bool isFlac = ext && _wcsicmp(ext, L".flac") == 0;
+            bool isWav  = ext && _wcsicmp(ext, L".wav") == 0;
+            if (IsUrlPath(s_filePath) || (!isMp3 && !isFlac && !isWav)) {
+                // Checked before touching playback: nothing to write, so nothing to stop
                 MessageBox(hwnd, L"Tag writing is supported for MP3, FLAC, and WAV files.\nOGG/M4A require an external tool.", L"Save Tags", MB_ICONWARNING);
-                if (wasPlaying) PlayIndex(s_trackIdx);
                 break;
+            }
+            // The writers need exclusive access: release the file when it is playing or pre-loaded as the next
+            // gapless track. Decided by path, because s_trackIdx can be -1 (opened by path) or stale.
+            auto same = [&](int i) { return i >= 0 && i < (int)g_playlist.size() && _wcsicmp(g_playlist[i].path, s_filePath) == 0; };
+            bool inUse = currentStream && g_decStream && (same(g_currentIndex) || same(g_decNextIdx));
+            int resumeIdx = g_currentIndex;
+            double resumePos = inUse ? GetPlayPos() : 0.0;
+            if (inUse) StopAudio();
+            bool ok = false;
+            if (isMp3) {
+                ok = WriteID3v2ToMP3(s_filePath, title, artist, album, year, track, genre, s_tagsLoaded);
+            } else if (isFlac) {
+                ok = WriteTagsToFLAC(s_filePath, title, artist, album, year, track, genre, s_tagsLoaded);
+            } else {
+                ok = WriteID3v2ToWAV(s_filePath, title, artist, album, year, track, genre, s_tagsLoaded);
+            }
+            // Resume before any message box so playback isn't held silent behind it
+            if (inUse && resumeIdx >= 0 && resumeIdx < (int)g_playlist.size()) {
+                PlayIndex(resumeIdx);
+                if (resumePos > 1.0) SeekToSeconds(resumePos);
             }
             if (ok) {
                 // Artwork: keep current hArt (already correct from Discogs preview or original).
@@ -10844,13 +12797,14 @@ static LRESULT CALLBACK InfoWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                         g_thumbCache.erase(it);
                     }
                 }
+                // Column View reads tags through this per-path cache
+                ColumnCacheForget(s_filePath);
                 // Refresh playlist listbox
                 if (hListBox) InvalidateRect(hListBox, NULL, FALSE);
                 MessageBox(hwnd, L"Tags saved successfully.", L"Save Tags", MB_ICONINFORMATION);
             } else {
                 MessageBox(hwnd, L"Failed to write tags.\nMake sure the file is not read-only.", L"Save Tags", MB_ICONERROR);
             }
-            if (wasPlaying) PlayIndex(s_trackIdx);
             break;
         }
         }
@@ -10938,6 +12892,271 @@ void OpenAudioInfoForPath(const wchar_t* path)
 }
 
 // ============================================================
+//  Themed owner-drawn buttons (reusable; used by the Convert dialog)
+//  Create push buttons / check boxes with BS_OWNERDRAW, call
+//  ThemedButtonAttach() once, and paint them from the parent's
+//  WM_DRAWITEM with ThemedButtonPaint() / ThemedCheckPaint().
+//  Light mode draws the system visual style (looks like stock controls);
+//  dark mode paints with g_theme colours like the main window's buttons.
+//  Owner-drawn buttons keep no check state, so the subclass stores it and
+//  answers BM_GETCHECK / BM_SETCHECK; the parent flips it on BN_CLICKED
+//  with ThemedCheckToggle().
+// ============================================================
+#include <vssym32.h>   // BP_PUSHBUTTON / BP_CHECKBOX part and state ids
+
+static HWND g_themedHotBtn = NULL;     // owner-drawn button under the mouse
+static const wchar_t THEMED_CHK_PROP[]  = L"BillyThemedChk";   // on a check box: checked
+static const wchar_t THEMED_PUSH_PROP[] = L"BillyThemedPush";  // on a push button: marker
+static const wchar_t THEMED_DEF_PROP[]  = L"BillyThemedDef";   // on the parent: its default button
+
+// The push button that shows the default ring: the focused push button, or the
+// parent's default button when no push button has focus (never two at once)
+static bool ThemedButtonIsDefault(HWND hBtn)
+{
+    HWND f = GetFocus();
+    if (f && GetParent(f) == GetParent(hBtn) && GetProp(f, THEMED_PUSH_PROP)) return f == hBtn;
+    return GetProp(GetParent(hBtn), THEMED_DEF_PROP) == (HANDLE)hBtn;
+}
+
+static LRESULT CALLBACK ThemedBtnSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
+                                              UINT_PTR uId, DWORD_PTR isCheck)
+{
+    switch (msg) {
+    case WM_LBUTTONDBLCLK:
+        // An owner-drawn button reports a quick second click as BN_DOUBLECLICKED without
+        // pressing. A check box makes it a normal press so it toggles like a stock one;
+        // a push button ignores it, so a double-click is one click (Start must not turn
+        // straight into Stop).
+        if (!isCheck) return 0;
+        msg = WM_LBUTTONDOWN;
+        break;
+    case WM_GETDLGCODE:
+        // Push buttons take Enter themselves (IsDialogMessage then passes it on), so
+        // the key-repeat bit can be checked below
+        if (!isCheck && wParam == VK_RETURN)
+            return DefSubclassProc(hwnd, msg, wParam, lParam) | DLGC_WANTMESSAGE;
+        break;
+    case WM_KEYDOWN:
+        if (!isCheck && wParam == VK_RETURN) {
+            // Click once per key press; auto-repeat of a held Enter is ignored
+            if (!(lParam & (1 << 30)) && IsWindowEnabled(hwnd))
+                SendMessage(GetParent(hwnd), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(hwnd), BN_CLICKED), (LPARAM)hwnd);
+            return 0;
+        }
+        break;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        if (!isCheck) {
+            // The default ring follows the focused push button: repaint this one and the
+            // parent's default button once focus has settled
+            LRESULT r = DefSubclassProc(hwnd, msg, wParam, lParam);
+            InvalidateRect(hwnd, NULL, FALSE);
+            HWND def = (HWND)GetProp(GetParent(hwnd), THEMED_DEF_PROP);
+            if (def && def != hwnd) InvalidateRect(def, NULL, FALSE);
+            return r;
+        }
+        break;
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&tme);
+        if (g_themedHotBtn != hwnd) {
+            HWND old = g_themedHotBtn;
+            g_themedHotBtn = hwnd;
+            if (old && IsWindow(old)) InvalidateRect(old, NULL, FALSE);
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        break;
+    }
+    case WM_MOUSELEAVE:
+        if (g_themedHotBtn == hwnd) { g_themedHotBtn = NULL; InvalidateRect(hwnd, NULL, FALSE); }
+        break;
+    case WM_ENABLE:
+        // A disabled window gets no mouse messages, so drop the hover state now
+        if (!wParam && g_themedHotBtn == hwnd) g_themedHotBtn = NULL;
+        break;
+    case BM_GETCHECK:
+        if (isCheck) return GetProp(hwnd, THEMED_CHK_PROP) ? BST_CHECKED : BST_UNCHECKED;
+        break;
+    case BM_SETCHECK:
+        if (isCheck) {
+            if (wParam == BST_CHECKED) SetProp(hwnd, THEMED_CHK_PROP, (HANDLE)1);
+            else RemoveProp(hwnd, THEMED_CHK_PROP);
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        break;
+    case WM_NCDESTROY:
+        if (g_themedHotBtn == hwnd) g_themedHotBtn = NULL;
+        RemoveProp(hwnd, THEMED_CHK_PROP);
+        RemoveProp(hwnd, THEMED_PUSH_PROP);
+        if (GetProp(GetParent(hwnd), THEMED_DEF_PROP) == (HANDLE)hwnd) RemoveProp(GetParent(hwnd), THEMED_DEF_PROP);
+        RemoveWindowSubclass(hwnd, ThemedBtnSubclassProc, uId);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wParam, lParam);
+}
+
+// isCheck: the button is a check box (BS_OWNERDRAW) painted with ThemedCheckPaint.
+// isDefault: a push button that is the parent's default (Enter) button.
+static void ThemedButtonAttach(HWND hBtn, bool isCheck, bool isDefault = false)
+{
+    if (!hBtn) return;
+    if (!isCheck) SetProp(hBtn, THEMED_PUSH_PROP, (HANDLE)1);
+    if (!isCheck && isDefault) SetProp(GetParent(hBtn), THEMED_DEF_PROP, (HANDLE)hBtn);
+    SetWindowSubclass(hBtn, ThemedBtnSubclassProc, 1, isCheck ? 1 : 0);
+}
+
+static void ThemedCheckToggle(HWND hChk)
+{
+    bool on = SendMessage(hChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    SendMessage(hChk, BM_SETCHECK, on ? BST_UNCHECKED : BST_CHECKED, 0);
+}
+
+static bool ThemedBtnIsHot(HWND h)
+{
+    if (g_themedHotBtn != h) return false;
+    POINT pt; RECT rc;
+    GetCursorPos(&pt); GetWindowRect(h, &rc);
+    return PtInRect(&rc, pt) != FALSE;
+}
+
+// The default ring (accent border / defaulted style) goes to ThemedButtonIsDefault()
+static void ThemedButtonPaint(const DRAWITEMSTRUCT* dis)
+{
+    HDC  dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
+    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    bool focused  = (dis->itemState & ODS_FOCUS) != 0;
+    bool isDefault = ThemedButtonIsDefault(dis->hwndItem);
+    bool hot      = !disabled && ThemedBtnIsHot(dis->hwndItem);
+    wchar_t text[128] = L"";
+    GetWindowText(dis->hwndItem, text, _countof(text));
+    HFONT font = (HFONT)SendMessage(dis->hwndItem, WM_GETFONT, 0, 0);
+    HFONT oldFont = (HFONT)SelectObject(dc, font ? font : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(dc, TRANSPARENT);
+    const UINT dt = DT_CENTER | DT_VCENTER | DT_SINGLELINE;
+
+    if (g_darkMode) {
+        COLORREF face, txt, border;
+        if (disabled)     { face = g_theme.btnFace; txt = g_theme.textDim; border = g_theme.seekTrk; }
+        else if (pressed) { face = g_theme.accent;  txt = RGB(255, 255, 255); border = g_theme.accent; }
+        else if (hot)     { face = 0xF0D2B4;        txt = 0x1A1A1A; border = g_theme.accent; } // main window hover tint
+        else              { face = g_theme.btnFace; txt = g_theme.text;
+                            border = isDefault ? g_theme.accent : g_theme.btnBorder; }
+        HBRUSH br = CreateSolidBrush(face); FillRect(dc, &rc, br); DeleteObject(br);
+        HBRUSH bb = CreateSolidBrush(border); FrameRect(dc, &rc, bb); DeleteObject(bb);
+        SetTextColor(dc, txt);
+        DrawText(dc, text, -1, &rc, dt);
+    } else {
+        FillRect(dc, &rc, g_brBg);
+        HTHEME th = OpenThemeData(dis->hwndItem, L"BUTTON");
+        if (th) {
+            int st = disabled ? PBS_DISABLED : pressed ? PBS_PRESSED : hot ? PBS_HOT
+                   : isDefault ? PBS_DEFAULTED : PBS_NORMAL;
+            DrawThemeBackground(th, dc, BP_PUSHBUTTON, st, &rc, NULL);
+            DrawThemeText(th, dc, BP_PUSHBUTTON, st, text, -1, dt, 0, &rc);
+            CloseThemeData(th);
+        } else {
+            RECT fr = rc;
+            if (isDefault && !disabled) { FrameRect(dc, &fr, (HBRUSH)GetStockObject(BLACK_BRUSH)); InflateRect(&fr, -1, -1); }
+            DrawFrameControl(dc, &fr, DFC_BUTTON, DFCS_BUTTONPUSH | (pressed ? DFCS_PUSHED : 0));
+            RECT tr = rc; if (pressed) OffsetRect(&tr, 1, 1);
+            SetTextColor(dc, GetSysColor(disabled ? COLOR_GRAYTEXT : COLOR_BTNTEXT));
+            DrawText(dc, text, -1, &tr, dt);
+        }
+    }
+    if (focused && !(dis->itemState & ODS_NOFOCUSRECT)) {
+        RECT fr = rc; InflateRect(&fr, -3, -3);
+        SetTextColor(dc, g_darkMode ? RGB(255, 255, 255) : RGB(0, 0, 0));
+        SetBkColor(dc, g_darkMode ? RGB(0, 0, 0) : RGB(255, 255, 255));
+        DrawFocusRect(dc, &fr);
+    }
+    SelectObject(dc, oldFont);
+}
+
+// Check box: 13x13 box at the left, text after it, vertically centred
+static void ThemedCheckPaint(const DRAWITEMSTRUCT* dis)
+{
+    HDC  dc = dis->hDC;
+    RECT rc = dis->rcItem;
+    bool checked  = SendMessage(dis->hwndItem, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
+    bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    bool focused  = (dis->itemState & ODS_FOCUS) != 0;
+    bool hot      = !disabled && ThemedBtnIsHot(dis->hwndItem);
+    wchar_t text[128] = L"";
+    GetWindowText(dis->hwndItem, text, _countof(text));
+    HFONT font = (HFONT)SendMessage(dis->hwndItem, WM_GETFONT, 0, 0);
+    HFONT oldFont = (HFONT)SelectObject(dc, font ? font : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(dc, TRANSPARENT);
+
+    FillRect(dc, &rc, g_brBg);
+    const int bs = 13;
+    int top = rc.top + (rc.bottom - rc.top - bs) / 2;
+    RECT box = { rc.left, top, rc.left + bs, top + bs };
+    COLORREF txt;
+    if (g_darkMode) {
+        COLORREF fill, border, tick = RGB(255, 255, 255);
+        if (disabled)     { fill = checked ? g_theme.seekTrk : g_theme.bg; border = g_theme.seekTrk; tick = g_theme.textDim; }
+        else if (checked) { fill = g_theme.accent; border = (hot || pressed) ? g_theme.text : g_theme.accent; }
+        else              { fill = pressed ? g_theme.seekTrk : g_theme.bgList;
+                            border = (hot || pressed) ? g_theme.accent : g_theme.textDim; }
+        HBRUSH br = CreateSolidBrush(fill); FillRect(dc, &box, br); DeleteObject(br);
+        HBRUSH bb = CreateSolidBrush(border); FrameRect(dc, &box, bb); DeleteObject(bb);
+        if (checked) {
+            HPEN pen = CreatePen(PS_SOLID, 2, tick);
+            HPEN op = (HPEN)SelectObject(dc, pen);
+            POINT pts[3] = { { box.left + 3, box.top + 6 }, { box.left + 5, box.top + 9 }, { box.left + 10, box.top + 3 } };
+            Polyline(dc, pts, 3);
+            SelectObject(dc, op); DeleteObject(pen);
+        }
+        txt = disabled ? g_theme.textDim : g_theme.text;
+    } else {
+        HTHEME th = OpenThemeData(dis->hwndItem, L"BUTTON");
+        if (th) {
+            int st = (checked ? CBS_CHECKEDNORMAL : CBS_UNCHECKEDNORMAL)
+                   + (disabled ? 3 : pressed ? 2 : hot ? 1 : 0);   // NORMAL, HOT, PRESSED, DISABLED
+            DrawThemeBackground(th, dc, BP_CHECKBOX, st, &box, NULL);
+            CloseThemeData(th);
+        } else {
+            DrawFrameControl(dc, &box, DFC_BUTTON, DFCS_BUTTONCHECK | (checked ? DFCS_CHECKED : 0)
+                             | (disabled ? DFCS_INACTIVE : 0) | (pressed ? DFCS_PUSHED : 0));
+        }
+        txt = GetSysColor(disabled ? COLOR_GRAYTEXT : COLOR_BTNTEXT);
+    }
+    RECT tr = rc; tr.left = box.right + 5;
+    SetTextColor(dc, txt);
+    DrawText(dc, text, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (focused && !(dis->itemState & ODS_NOFOCUSRECT)) {
+        RECT cr = tr;
+        DrawText(dc, text, -1, &cr, DT_LEFT | DT_SINGLELINE | DT_CALCRECT);
+        int h = cr.bottom - cr.top;
+        RECT fr = { tr.left - 2, tr.top + (tr.bottom - tr.top - h) / 2, min(cr.right + 2, (LONG)rc.right),
+                    tr.top + (tr.bottom - tr.top - h) / 2 + h };
+        SetTextColor(dc, g_darkMode ? RGB(255, 255, 255) : RGB(0, 0, 0));
+        SetBkColor(dc, g_darkMode ? RGB(0, 0, 0) : RGB(255, 255, 255));
+        DrawFocusRect(dc, &fr);
+    }
+    SelectObject(dc, oldFont);
+}
+
+// Width a check box needs for its text: box + gap + text + focus-rectangle slack
+static int ThemedCheckWidth(HWND hChk)
+{
+    wchar_t text[128] = L"";
+    GetWindowText(hChk, text, _countof(text));
+    HDC dc = GetDC(hChk);
+    HFONT font = (HFONT)SendMessage(hChk, WM_GETFONT, 0, 0);
+    HFONT of = (HFONT)SelectObject(dc, font ? font : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+    SIZE sz = {};
+    GetTextExtentPoint32(dc, text, (int)wcslen(text), &sz);
+    SelectObject(dc, of);
+    ReleaseDC(hChk, dc);
+    return 13 + 5 + sz.cx + 4;
+}
+
+// ============================================================
 //  Convert Dialog
 //  Bulk audio file converter with format/quality options
 // ============================================================
@@ -10946,9 +13165,14 @@ struct ConvItem { wchar_t path[MAX_PATH]; wchar_t display[MAX_PATH]; };
 static std::vector<ConvItem> g_convItems;
 static wchar_t g_convOutDir[MAX_PATH] = L"";
 
+// Bumped on every Start and when the dialog closes: a worker whose generation no longer
+// matches was cancelled and must stop even if a later Start has reset g_convAbort.
+static volatile LONG g_convGen = 0;
+
 // ---- Conversion thread data ----
 struct ConvThreadData {
     HWND                  hwnd;
+    LONG                  gen;
     std::vector<ConvItem> items;
     wchar_t               outDir[MAX_PATH];
     int                   fmt;           // 0=mp3,1=wav,2=flac,3=ogg,4=m4a
@@ -10962,9 +13186,12 @@ struct ConvThreadData {
 // Decode src to a PCM WAV file via BASS (no external encoder needed).
 // outSampleRate: 0 = keep original, else resample to the target rate
 // (anti-alias lowpass on downsampling + linear interpolation).
+// gen: the run's generation; a Stop/close (g_convAbort) or a newer run cancels the file
+// and its partial output is deleted.
 static bool ConvWriteWav(const wchar_t* src, const wchar_t* dst, bool normalize,
-                         int bitDepth = 16, int outSampleRate = 0)
+                         int bitDepth, int outSampleRate, LONG gen)
 {
+    auto cancelled = [gen]() { return g_convAbort || gen != g_convGen; };
     if (bitDepth != 16 && bitDepth != 24 && bitDepth != 32) bitDepth = 16;
     HSTREAM stream = BASS_StreamCreateFile(FALSE, src, 0, 0,
         BASS_STREAM_DECODE | BASS_UNICODE | BASS_SAMPLE_FLOAT);
@@ -10992,6 +13219,7 @@ static bool ConvWriteWav(const wchar_t* src, const wchar_t* dst, bool normalize,
         float peak = 0.0f;
         DWORD read;
         while ((read = BASS_ChannelGetData(stream, fbuf, FBUF_BYTES | BASS_DATA_FLOAT)) != (DWORD)-1 && read > 0) {
+            if (cancelled()) { BASS_StreamFree(stream); return false; }
             int count = (int)(read / sizeof(float));
             for (int i = 0; i < count; i++) {
                 float s = fabsf(fbuf[i]);
@@ -11026,19 +13254,23 @@ static bool ConvWriteWav(const wchar_t* src, const wchar_t* dst, bool normalize,
     DWORD dataSize = 0;
     long  dataSizePos = ftell(f); fwrite(&dataSize, 4, 1, f);
 
-    DWORD totalData = 0;
+    // 64-bit so a >4 GiB result is detected instead of wrapping the WAV header sizes
+    uint64_t totalData = 0;
+
+    // Per-call scratch buffers (not static: a second converter thread must not share them)
+    std::vector<float> tmp;
+    std::vector<short> sb;
 
     // Write `count` interleaved float samples at the requested bit depth
     auto writeSamples = [&](const float* data, int count) {
         if (bitDepth == 32) {
-            static std::vector<float> tmp;
             tmp.assign(data, data + count);
             for (int i = 0; i < count; i++) {
                 tmp[i] *= gainFactor;
                 if (tmp[i] >  1.0f) tmp[i] =  1.0f;
                 if (tmp[i] < -1.0f) tmp[i] = -1.0f;
             }
-            totalData += (DWORD)fwrite(tmp.data(), sizeof(float), count, f) * sizeof(float);
+            totalData += fwrite(tmp.data(), sizeof(float), count, f) * sizeof(float);
         } else if (bitDepth == 24) {
             for (int i = 0; i < count; i++) {
                 float s = data[i] * gainFactor;
@@ -11046,11 +13278,9 @@ static bool ConvWriteWav(const wchar_t* src, const wchar_t* dst, bool normalize,
                 if (s < -1.0f) s = -1.0f;
                 int32_t v = (int32_t)(s * 8388607.0f);
                 uint8_t b[3] = { (uint8_t)(v & 0xFF), (uint8_t)((v >> 8) & 0xFF), (uint8_t)((v >> 16) & 0xFF) };
-                fwrite(b, 1, 3, f);
-                totalData += 3;
+                totalData += fwrite(b, 1, 3, f);
             }
         } else {
-            static std::vector<short> sb;
             sb.resize(count);
             for (int i = 0; i < count; i++) {
                 float s = data[i] * gainFactor;
@@ -11058,7 +13288,7 @@ static bool ConvWriteWav(const wchar_t* src, const wchar_t* dst, bool normalize,
                 if (s < -1.0f) s = -1.0f;
                 sb[i] = (short)(s * 32767.0f);
             }
-            totalData += (DWORD)fwrite(sb.data(), 2, count, f) * 2;
+            totalData += fwrite(sb.data(), 2, count, f) * 2;
         }
     };
 
@@ -11082,7 +13312,10 @@ static bool ConvWriteWav(const wchar_t* src, const wchar_t* dst, bool normalize,
     std::vector<float> rsOut;
 
     DWORD read;
+    bool aborted = false;
     while ((read = BASS_ChannelGetData(stream, fbuf, FBUF_BYTES | BASS_DATA_FLOAT)) != (DWORD)-1 && read > 0) {
+        if (cancelled()) { aborted = true; break; }
+        if (ferror(f) || totalData > 0xFFFFFFFFull - 36) break;
         int count = (int)(read / sizeof(float));
         if (!resample) {
             writeSamples(fbuf, count);
@@ -11124,13 +13357,20 @@ static bool ConvWriteWav(const wchar_t* src, const wchar_t* dst, bool normalize,
             writeSamples(rsOut.data(), (int)rsOut.size());
     }
 
-    // Patch RIFF and data chunk sizes
-    fseek(f, 4, SEEK_SET);
-    DWORD riffFinal = 36 + totalData; fwrite(&riffFinal, 4, 1, f);
-    fseek(f, dataSizePos, SEEK_SET);  fwrite(&totalData, 4, 1, f);
-
-    fclose(f);
+    // Write error or >4 GiB of PCM: the output is truncated/corrupt, don't report it as converted
+    bool bad = aborted || ferror(f) || totalData > 0xFFFFFFFFull - 36;
+    if (!bad) {
+        // Patch RIFF and data chunk sizes
+        DWORD dataFinal = (DWORD)totalData, riffFinal = 36 + dataFinal;
+        fseek(f, 4, SEEK_SET);
+        fwrite(&riffFinal, 4, 1, f);
+        fseek(f, dataSizePos, SEEK_SET);
+        fwrite(&dataFinal, 4, 1, f);
+        if (ferror(f)) bad = true;
+    }
+    if (fclose(f) != 0) bad = true;
     BASS_StreamFree(stream);
+    if (bad) { DeleteFileW(dst); return false; }
     return (totalData > 0);
 }
 
@@ -11140,21 +13380,29 @@ static bool ConvFindFfmpeg(wchar_t* outPath, int maxLen)
     wchar_t exeDir[MAX_PATH];
     GetModuleFileNameW(NULL, exeDir, MAX_PATH);
     wchar_t* slash = wcsrchr(exeDir, L'\\');
-    if (slash) { slash[1] = 0; swprintf_s(outPath, maxLen, L"%sffmpeg.exe", exeDir); }
+    if (slash) { slash[1] = 0; _snwprintf_s(outPath, maxLen, _TRUNCATE, L"%sffmpeg.exe", exeDir); }
     else        { wcsncpy_s(outPath, maxLen, L"ffmpeg.exe", _TRUNCATE); }
     if (GetFileAttributesW(outPath) != INVALID_FILE_ATTRIBUTES) return true;
 
-    wchar_t found[MAX_PATH];
-    if (SearchPathW(NULL, L"ffmpeg", L".exe", MAX_PATH, found, NULL)) {
-        wcsncpy_s(outPath, maxLen, found, _TRUNCATE);
-        return true;
+    // Search PATH only: SearchPathW(NULL, ...) looks in the current directory first, which
+    // can be a downloaded folder holding a planted ffmpeg.exe.
+    DWORD n = GetEnvironmentVariableW(L"PATH", NULL, 0);
+    if (n) {
+        std::vector<wchar_t> pathEnv(n);
+        DWORD m = GetEnvironmentVariableW(L"PATH", pathEnv.data(), n);
+        wchar_t found[MAX_PATH];
+        DWORD r = (m && m < n) ? SearchPathW(pathEnv.data(), L"ffmpeg", L".exe", MAX_PATH, found, NULL) : 0;
+        if (r > 0 && r < MAX_PATH) {
+            wcsncpy_s(outPath, maxLen, found, _TRUNCATE);
+            return true;
+        }
     }
     return false;
 }
 
 // Run ffmpeg to encode src->dst with the given bitrate (and optional loudnorm)
 static bool ConvRunFfmpeg(const wchar_t* ffmpeg, const wchar_t* src, const wchar_t* dst,
-                           const wchar_t* qualArgs, bool normalize)
+                           const wchar_t* qualArgs, bool normalize, LONG gen)
 {
     wchar_t cmd[MAX_PATH * 3 + 256];
     if (normalize)
@@ -11166,17 +13414,50 @@ static bool ConvRunFfmpeg(const wchar_t* ffmpeg, const wchar_t* src, const wchar
             L"\"%s\" -y -i \"%s\" %s \"%s\"",
             ffmpeg, src, qualArgs, dst);
 
+    if (g_convAbort || gen != g_convGen) return false;   // stopped before this file began
     STARTUPINFOW si = {}; si.cb = sizeof(si);
     si.dwFlags     = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi))
+    // Job object that kills ffmpeg when its last handle closes, so it can't be orphaned
+    // if this process ends mid-encode. Started suspended so it is in the job before it runs.
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jl = {};
+        jl.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &jl, sizeof(jl))) {
+            CloseHandle(job); job = NULL;
+        }
+    }
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+        if (job) CloseHandle(job);
         return false;
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    }
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) { CloseHandle(job); job = NULL; }
+    ResumeThread(pi.hThread);
+    // Poll so a cancel (Abort / dialog closed) stops a long encode instead of waiting it out
+    bool aborted = false;
+    while (WaitForSingleObject(pi.hProcess, 200) == WAIT_TIMEOUT) {
+        if (g_convAbort || gen != g_convGen) {
+            TerminateProcess(pi.hProcess, 1);
+            // Its handle on dst must be gone before the delete below
+            if (WaitForSingleObject(pi.hProcess, 5000) == WAIT_TIMEOUT)
+                WaitForSingleObject(pi.hProcess, 15000);
+            aborted = true;
+            break;
+        }
+    }
     DWORD exitCode = 1;
     GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    if (job) CloseHandle(job);
+    if (aborted) {
+        // Partial output: delete it, or at least have it deleted at the next restart
+        if (!DeleteFileW(dst) && GetFileAttributesW(dst) != INVALID_FILE_ATTRIBUTES)
+            MoveFileExW(dst, NULL, MOVEFILE_DELAY_UNTIL_REBOOT);
+        return false;
+    }
     return (exitCode == 0);
 }
 
@@ -11195,7 +13476,7 @@ static DWORD WINAPI ConvThreadProc(LPVOID param)
     bool hasFfmpeg = needFfmpeg ? ConvFindFfmpeg(ffmpegPath, MAX_PATH) : false;
 
     for (int i = 0; i < total; i++) {
-        if (g_convAbort) break;
+        if (g_convAbort || d->gen != g_convGen) break;
 
         // Post progress (percent = files completed so far)
         int pct = (i * 100) / total;
@@ -11208,14 +13489,18 @@ static DWORD WINAPI ConvThreadProc(LPVOID param)
         wchar_t* dot = wcsrchr(base, L'.'); if (dot) *dot = 0;
 
         wchar_t outPath[MAX_PATH];
-        swprintf_s(outPath, ARRAYSIZE(outPath), L"%s\\%s.%s", d->outDir, base, ext);
+        // A path that doesn't fit MAX_PATH fails this file instead of being truncated
+        if (_snwprintf_s(outPath, ARRAYSIZE(outPath), _TRUNCATE, L"%s\\%s.%s", d->outDir, base, ext) < 0) continue;
         // Target exists (e.g. converting into the source folder with the same
         // name): append _01, _02, ... instead of overwriting or failing
         if (GetFileAttributesW(outPath) != INVALID_FILE_ATTRIBUTES) {
+            bool tooLong = false;
             for (int suffix = 1; suffix <= 99; suffix++) {
-                swprintf_s(outPath, ARRAYSIZE(outPath), L"%s\\%s_%02d.%s", d->outDir, base, suffix, ext);
+                if (_snwprintf_s(outPath, ARRAYSIZE(outPath), _TRUNCATE, L"%s\\%s_%02d.%s", d->outDir, base, suffix, ext) < 0) { tooLong = true; break; }
                 if (GetFileAttributesW(outPath) == INVALID_FILE_ATTRIBUTES) break;
             }
+            // No free name up to _99: fail this file rather than overwrite (and on Stop delete) _99
+            if (tooLong || GetFileAttributesW(outPath) != INVALID_FILE_ATTRIBUTES) continue;
         }
 
         bool success = false;
@@ -11225,23 +13510,50 @@ static DWORD WINAPI ConvThreadProc(LPVOID param)
             const wchar_t* pcmFmt = (d->wavBitDepth == 32) ? L"f32le" :
                                     (d->wavBitDepth == 24) ? L"s24le" : L"s16le";
             swprintf_s(wavArgs, L"-ar %d -c:a pcm_%s", d->outSampleRate, pcmFmt);
-            success = ConvRunFfmpeg(ffmpegPath, d->items[i].path, outPath, wavArgs, d->normalize);
+            success = ConvRunFfmpeg(ffmpegPath, d->items[i].path, outPath, wavArgs, d->normalize, d->gen);
         } else if (d->fmt == 1) {
             // WAV native (resamples internally when a target rate is set)
-            success = ConvWriteWav(d->items[i].path, outPath, d->normalize, d->wavBitDepth, d->outSampleRate);
+            success = ConvWriteWav(d->items[i].path, outPath, d->normalize, d->wavBitDepth, d->outSampleRate, d->gen);
         } else if (hasFfmpeg) {
-            success = ConvRunFfmpeg(ffmpegPath, d->items[i].path, outPath, d->qualArgs, d->normalize);
+            const wchar_t* qa = d->qualArgs;
+            wchar_t nargs[96];
+            if (d->normalize && d->outSampleRate == 0) {
+                // ffmpeg's single-pass loudnorm upsamples to 192 kHz; pin the output rate to the
+                // source's, clamped to what the chosen encoder accepts.
+                DWORD rate = 48000;
+                HSTREAM ps = BASS_StreamCreateFile(FALSE, d->items[i].path, 0, 0, BASS_STREAM_DECODE | BASS_UNICODE);
+                if (ps) {
+                    BASS_CHANNELINFO pci = {};
+                    BASS_ChannelGetInfo(ps, &pci);
+                    BASS_StreamFree(ps);
+                    if (pci.freq > 0) rate = pci.freq;
+                }
+                bool okRate;
+                if (d->fmt == 2 || d->fmt == 3) {
+                    okRate = rate >= 8000 && rate <= 192000;
+                } else {
+                    static const DWORD rates[] = { 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000 };
+                    int nRates = (d->fmt == 4) ? 12 : 9; // AAC also takes the high rates
+                    okRate = false;
+                    for (int k = 0; k < nRates; k++) if (rates[k] == rate) { okRate = true; break; }
+                }
+                if (!okRate) rate = (rate % 11025 == 0) ? 44100 : 48000;
+                if (_snwprintf_s(nargs, _countof(nargs), _TRUNCATE, L"%s -ar %lu", d->qualArgs, rate) >= 0) qa = nargs;
+            }
+            success = ConvRunFfmpeg(ffmpegPath, d->items[i].path, outPath, qa, d->normalize, d->gen);
         } else {
             // No ffmpeg — fall back to WAV (with resampling if requested)
             wchar_t wavOut[MAX_PATH];
-            swprintf_s(wavOut, ARRAYSIZE(wavOut), L"%s\\%s.wav", d->outDir, base);
+            if (_snwprintf_s(wavOut, ARRAYSIZE(wavOut), _TRUNCATE, L"%s\\%s.wav", d->outDir, base) < 0) continue;
             if (GetFileAttributesW(wavOut) != INVALID_FILE_ATTRIBUTES) {
+                bool tooLong = false;
                 for (int suffix = 1; suffix <= 99; suffix++) {
-                    swprintf_s(wavOut, ARRAYSIZE(wavOut), L"%s\\%s_%02d.wav", d->outDir, base, suffix);
+                    if (_snwprintf_s(wavOut, ARRAYSIZE(wavOut), _TRUNCATE, L"%s\\%s_%02d.wav", d->outDir, base, suffix) < 0) { tooLong = true; break; }
                     if (GetFileAttributesW(wavOut) == INVALID_FILE_ATTRIBUTES) break;
                 }
+                if (tooLong || GetFileAttributesW(wavOut) != INVALID_FILE_ATTRIBUTES) continue;   // no free name
             }
-            success = ConvWriteWav(d->items[i].path, wavOut, d->normalize, 16, d->outSampleRate);
+            success = ConvWriteWav(d->items[i].path, wavOut, d->normalize, 16, d->outSampleRate, d->gen);
         }
         if (success) ok++;
     }
@@ -11298,60 +13610,264 @@ static LRESULT CALLBACK ConvListSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     return CallWindowProc(g_OldConvListProc, hwnd, msg, wParam, lParam);
 }
 
+// Label ids, so the layout can find the labels
+#define ID_CONV_LBL_FILES   517
+#define ID_CONV_LBL_OUTDIR  518
+#define ID_CONV_LBL_FORMAT  519
+#define ID_CONV_LBL_QUALITY 520
+#define ID_CONV_LBL_SRATE   521
+
+// Default client size, which is also the minimum (WM_GETMINMAXINFO): every control fits
+static const int CONV_MIN_CW = 716, CONV_MIN_CH = 470;
+
+// Set by Stop: the run is winding down; cleared when its WM_CONV_DONE arrives
+static bool g_convStopping = false;
+
+// The "Abort and close?" question is open: a run that ends meanwhile shows no popup
+static bool g_convAskingClose = false;
+
+// A WM_CONV_THEME is already posted (system theme/setting changes come in bursts)
+static bool g_convThemePending = false;
+
+// Dark mode: the output-folder edit and the file list have no border of their own
+// (the 3D client edge is drawn in light system colours); the dialog paints one here
+static RECT g_convOutFrame  = {};
+static RECT g_convListFrame = {};
+
+static int ConvTextWidth(HWND hwnd, HFONT font, const wchar_t* s)
+{
+    HDC dc = GetDC(hwnd);
+    HFONT of = (HFONT)SelectObject(dc, font ? font : (HFONT)GetStockObject(DEFAULT_GUI_FONT));
+    SIZE sz = {};
+    GetTextExtentPoint32(dc, s, (int)wcslen(s), &sz);
+    SelectObject(dc, of);
+    ReleaseDC(hwnd, dc);
+    return sz.cx;
+}
+
+// Positions every control from the client size (used by WM_CREATE and WM_SIZE).
+// The file list takes all extra room; the rows below it keep their height and
+// follow the bottom edge.
+static void ConvLayout(HWND hwnd)
+{
+    RECT rc; GetClientRect(hwnd, &rc);
+    int W = max((int)rc.right,  CONV_MIN_CW);
+    int H = max((int)rc.bottom, CONV_MIN_CH);
+    const int M = 8;
+
+    // Rows, from the bottom up
+    int btnY  = H - M - 32;      // Start / Close, 32 tall
+    int statY = btnY - 32;       // status text, 30 tall
+    int progY = statY - 26;      // progress bar, 20 tall
+    int optY  = progY - 28;      // check boxes, 18 tall
+    int fmtY  = optY - 30;       // format / quality / sample-rate combos
+    int outY  = fmtY - 36;       // output folder, Browse 26 tall
+    int addY  = outY - 36;       // list buttons, 26 tall
+    int listY = 26, listH = addY - 6 - listY;
+
+    int wOutLbl = ConvTextWidth(hwnd, g_fontBold, L"Output Folder:");
+    int wFmtLbl = ConvTextWidth(hwnd, g_fontBold, L"Output Format:");
+    int wQLbl   = ConvTextWidth(hwnd, g_fontBold, L"Quality:") + 2;
+    int wSRLbl  = ConvTextWidth(hwnd, g_fontBold, L"Sample Rate:") + 2;
+    int col1    = M + max(wOutLbl, wFmtLbl) + 8;     // left edge of the folder edit and format combo
+
+    RECT oldFrame = g_convOutFrame, oldListFrame = g_convListFrame;
+    int browseX = W - M - 88;
+    RECT frame = { col1, outY + 1, browseX - 8, outY + 1 + 24 };
+    RECT listFrame = { M, listY, W - M, listY + listH };
+    int lb = g_darkMode ? 1 : 0;   // dark: list sits inside the painted 1-px border
+
+    HWND hNorm = GetDlgItem(hwnd, ID_CONV_NORMALIZE);
+    HWND hMeta = GetDlgItem(hwnd, ID_CONV_METADATA);
+    int wNorm = hNorm ? ThemedCheckWidth(hNorm) : 150;
+    int wMeta = hMeta ? ThemedCheckWidth(hMeta) : 150;
+
+    struct Pos { int id, x, y, w, h; bool moveOnly; };
+    int qLblX = col1 + 160 + 12, qX = qLblX + wQLbl + 4;
+    int sLblX = qX + 160 + 12,   sX = sLblX + wSRLbl + 4;
+    const Pos pos[] = {
+        { ID_CONV_LBL_FILES,   M, 7, 300, 18, false },
+        { ID_CONV_LIST,        M + lb, listY + lb, W - 2 * M - 2 * lb, listH - 2 * lb, false },
+        { ID_CONV_ADDPLAYLIST, M, addY, 130, 26, false },
+        { ID_CONV_ADDFOLDER,   M + 134, addY, 120, 26, false },
+        { ID_CONV_REMOVE,      M + 258, addY, 120, 26, false },
+        { ID_CONV_SELECTALL,   M + 382, addY, 90, 26, false },
+        { ID_CONV_LBL_OUTDIR,  M, outY + 5, wOutLbl + 2, 18, false },
+        { ID_CONV_OUTDIR,      g_darkMode ? frame.left + 4 : frame.left, g_darkMode ? frame.top + 3 : frame.top,
+                               g_darkMode ? frame.right - frame.left - 8 : frame.right - frame.left,
+                               g_darkMode ? 18 : frame.bottom - frame.top, false },
+        { ID_CONV_BROWSE,      browseX, outY, 88, 26, false },
+        { ID_CONV_LBL_FORMAT,  M, fmtY + 3, wFmtLbl + 2, 18, false },
+        { ID_CONV_FORMAT,      col1, fmtY, 0, 0, true },       // combos: keep their drop-down height
+        { ID_CONV_LBL_QUALITY, qLblX, fmtY + 3, wQLbl, 18, false },
+        { ID_CONV_QUALITY,     qX, fmtY, 0, 0, true },
+        { ID_CONV_LBL_SRATE,   sLblX, fmtY + 3, wSRLbl, 18, false },
+        { ID_CONV_SRATE,       sX, fmtY, 0, 0, true },
+        { ID_CONV_NORMALIZE,   M, optY, wNorm, 18, false },
+        { ID_CONV_METADATA,    M + wNorm + 16, optY, wMeta, 18, false },
+        { ID_CONV_PROGRESS,    M, progY, W - 2 * M, 20, false },
+        { ID_CONV_STATUS,      M, statY, W - 2 * M, 30, false },
+        { ID_CONV_START,       M, btnY, 200, 32, false },
+        { ID_CONV_CLOSE,       W - M - 92, btnY, 92, 32, false },
+    };
+    HDWP dwp = BeginDeferWindowPos(_countof(pos));
+    for (const Pos& p : pos) {
+        HWND h = GetDlgItem(hwnd, p.id);
+        if (!h) continue;
+        UINT fl = SWP_NOZORDER | SWP_NOACTIVATE | (p.moveOnly ? SWP_NOSIZE : 0);
+        if (dwp) dwp = DeferWindowPos(dwp, h, NULL, p.x, p.y, p.w, p.h, fl);
+        else     SetWindowPos(h, NULL, p.x, p.y, p.w, p.h, fl);
+    }
+    if (dwp) EndDeferWindowPos(dwp);
+
+    // Controls whose content depends on their width: repaint all of them, not just
+    // the newly exposed strip (wrapped status text, progress fill, edit text)
+    static const int stretchy[] = { ID_CONV_STATUS, ID_CONV_PROGRESS, ID_CONV_OUTDIR };
+    for (int id : stretchy) { HWND h = GetDlgItem(hwnd, id); if (h) InvalidateRect(h, NULL, TRUE); }
+
+    // Painted edit / list borders: wipe the old ones, draw the new ones (the children
+    // clip these rectangles, so only the border strips are repainted)
+    g_convOutFrame  = g_darkMode ? frame : RECT{};
+    g_convListFrame = g_darkMode ? listFrame : RECT{};
+    const RECT* frames[] = { &oldFrame, &oldListFrame, &g_convOutFrame, &g_convListFrame };
+    for (const RECT* r : frames) if (!IsRectEmpty(r)) InvalidateRect(hwnd, r, TRUE);
+}
+
+// Sent by ApplyTheme() when dark mode is switched, and posted after a system theme change
+#define WM_CONV_THEME (WM_APP + 41)
+
+// Everything about the dialog that depends on dark/light mode, except what is painted
+// (owner-drawn buttons, WM_CTLCOLOR*, WM_PAINT borders read g_darkMode as they paint).
+// Used by WM_CREATE and WM_CONV_THEME; safe to call repeatedly.
+static void ConvApplyTheme(HWND hwnd)
+{
+    BOOL dk = g_darkMode ? TRUE : FALSE;   // title bar: 20 = Win10 1903+/Win11, 19 = Win10 1809
+    DwmSetWindowAttribute(hwnd, 20, &dk, sizeof(dk));
+    DwmSetWindowAttribute(hwnd, 19, &dk, sizeof(dk));
+
+    auto setClientEdge = [](HWND h, bool on) {
+        if (!h) return;
+        LONG_PTR ex = GetWindowLongPtr(h, GWL_EXSTYLE);
+        LONG_PTR nx = on ? (ex | WS_EX_CLIENTEDGE) : (ex & ~(LONG_PTR)WS_EX_CLIENTEDGE);
+        if (nx != ex) {
+            SetWindowLongPtr(h, GWL_EXSTYLE, nx);
+            SetWindowPos(h, NULL, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    };
+
+    // File list: dark scroll bar like the main list; dark mode uses the painted border
+    HWND hList = GetDlgItem(hwnd, ID_CONV_LIST);
+    if (hList) SetWindowTheme(hList, g_darkMode ? L"DarkMode_Explorer" : NULL, NULL);
+    setClientEdge(hList, !g_darkMode);
+
+    // Output-folder edit: same border treatment
+    setClientEdge(GetDlgItem(hwnd, ID_CONV_OUTDIR), !g_darkMode);
+
+    // Combo boxes: dark closed field and frame (list colours come from WM_CTLCOLORLISTBOX),
+    // dark scroll bar in the drop-down list
+    static const int combos[] = { ID_CONV_FORMAT, ID_CONV_QUALITY, ID_CONV_SRATE };
+    for (int id : combos) {
+        HWND c = GetDlgItem(hwnd, id);
+        if (!c) continue;
+        SetWindowTheme(c, g_darkMode ? L"DarkMode_CFD" : NULL, NULL);
+        COMBOBOXINFO cbi = { sizeof(cbi) };
+        if (GetComboBoxInfo(c, &cbi) && cbi.hwndList)
+            SetWindowTheme(cbi.hwndList, g_darkMode ? L"DarkMode_Explorer" : NULL, NULL);
+    }
+
+    // Progress bar: the visual style ignores bar colours, so dark mode drops it, and the
+    // light 3D edge an unstyled progress bar gives itself, and uses track + accent colours
+    HWND hProg = GetDlgItem(hwnd, ID_CONV_PROGRESS);
+    if (hProg) {
+        if (g_darkMode) {
+            SetWindowTheme(hProg, L"", L"");
+            LONG_PTR pex = GetWindowLongPtr(hProg, GWL_EXSTYLE);
+            if (pex & (WS_EX_STATICEDGE | WS_EX_CLIENTEDGE)) {
+                SetWindowLongPtr(hProg, GWL_EXSTYLE, pex & ~(LONG_PTR)(WS_EX_STATICEDGE | WS_EX_CLIENTEDGE));
+                SetWindowPos(hProg, NULL, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            }
+            SendMessage(hProg, PBM_SETBKCOLOR, 0, (LPARAM)g_theme.seekTrk);
+            SendMessage(hProg, PBM_SETBARCOLOR, 0, (LPARAM)g_theme.accent);
+        } else {
+            SendMessage(hProg, PBM_SETBKCOLOR, 0, (LPARAM)CLR_DEFAULT);
+            SendMessage(hProg, PBM_SETBARCOLOR, 0, (LPARAM)CLR_DEFAULT);
+            SetWindowTheme(hProg, NULL, NULL);
+        }
+    }
+
+    ConvLayout(hwnd);   // list / edit positions differ between the modes
+    RedrawWindow(hwnd, NULL, NULL, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
+}
+
+// Running: Start becomes Stop, and the controls that define the job are locked.
+// The file list stays enabled for scrolling and selecting (selection does not
+// affect a run: the worker owns a copy of the items), and so does Select All;
+// the read-only folder edit stays enabled so its text keeps full contrast.
+static void ConvSetRunningUI(HWND hwnd, bool running)
+{
+    static const int locked[] = { ID_CONV_ADDPLAYLIST, ID_CONV_ADDFOLDER, ID_CONV_REMOVE, ID_CONV_BROWSE,
+                                  ID_CONV_FORMAT, ID_CONV_QUALITY, ID_CONV_SRATE,
+                                  ID_CONV_NORMALIZE, ID_CONV_METADATA };
+    HWND hFocus = GetFocus();
+    for (int id : locked) {
+        HWND h = GetDlgItem(hwnd, id);
+        if (!h) continue;
+        if (running && (h == hFocus || IsChild(h, hFocus))) SetFocus(GetDlgItem(hwnd, ID_CONV_START));
+        EnableWindow(h, running ? FALSE : TRUE);
+    }
+    HWND hStart = GetDlgItem(hwnd, ID_CONV_START);
+    SetWindowText(hStart, running ? L"Stop" : L"Start Conversion");
+    EnableWindow(hStart, TRUE);
+    InvalidateRect(hStart, NULL, FALSE);
+    EnableWindow(GetDlgItem(hwnd, ID_CONV_CLOSE), TRUE);
+}
+
 static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
     case WM_CREATE: {
-        if (g_darkMode) { BOOL dk = TRUE; DwmSetWindowAttribute(hwnd, 20, &dk, sizeof(dk)); DwmSetWindowAttribute(hwnd, 19, &dk, sizeof(dk)); }
         HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(hwnd, GWLP_HINSTANCE);
-        int cw = 700, ch = 580; (void)ch;
+        g_convStopping = false;
+        g_convAskingClose = false;
 
-        HWND hLbl1 = CreateWindow(L"STATIC", L"Files to Convert:",
-            WS_CHILD | WS_VISIBLE, 8, 8, 200, 16, hwnd, (HMENU)IDC_STATIC, hInst, NULL);
-        SendMessage(hLbl1, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
+        // Controls are created in tab order; ConvApplyTheme() at the end lays them out.
+        // Push buttons and check boxes are owner-drawn (ThemedButtonPaint / ThemedCheckPaint)
+        // so they follow the dark theme; in light mode they paint the system style.
+        const DWORD PB = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW;
+        const DWORD LB = WS_CHILD | WS_VISIBLE;
+        auto mk = [&](DWORD ex, const wchar_t* cls, const wchar_t* txt, DWORD style, int id,
+                      HFONT font, int w, int h) {
+            HWND c = CreateWindowEx(ex, cls, txt, style, 0, 0, w, h, hwnd, (HMENU)(INT_PTR)id, hInst, NULL);
+            if (c && font) SendMessage(c, WM_SETFONT, (WPARAM)font, FALSE);
+            return c;
+        };
 
-        CreateWindowEx(WS_EX_CLIENTEDGE, L"LISTBOX", NULL,
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_EXTENDEDSEL,
-            8, 26, cw - 16, 200, hwnd, (HMENU)ID_CONV_LIST, hInst, NULL);
-        HWND hList = GetDlgItem(hwnd, ID_CONV_LIST);
-        SendMessage(hList, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        mk(0, L"STATIC", L"Files to Convert:", LB, ID_CONV_LBL_FILES, g_fontBold, 0, 0);
+
+        HWND hList = mk(WS_EX_CLIENTEDGE, L"LISTBOX", NULL,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_EXTENDEDSEL,
+            ID_CONV_LIST, g_fontUI, 0, 0);
         SendMessage(hList, LB_SETITEMHEIGHT, 0, 18);
         g_OldConvListProc = (WNDPROC)SetWindowLongPtr(hList, GWLP_WNDPROC, (LONG_PTR)ConvListSubProc);
 
-        int bx = 8, by = 232, bh2 = 26;
-        HWND hAddPl = CreateWindow(L"BUTTON", L"+ From Playlist",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, bx, by, 130, bh2, hwnd, (HMENU)ID_CONV_ADDPLAYLIST, hInst, NULL);
-        SendMessage(hAddPl, WM_SETFONT, (WPARAM)g_fontUI, TRUE); bx += 134;
-        HWND hAddFld = CreateWindow(L"BUTTON", L"+ Add Folder...",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, bx, by, 120, bh2, hwnd, (HMENU)ID_CONV_ADDFOLDER, hInst, NULL);
-        SendMessage(hAddFld, WM_SETFONT, (WPARAM)g_fontUI, TRUE); bx += 124;
-        HWND hRem = CreateWindow(L"BUTTON", L"Remove Selected",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, bx, by, 120, bh2, hwnd, (HMENU)ID_CONV_REMOVE, hInst, NULL);
-        SendMessage(hRem, WM_SETFONT, (WPARAM)g_fontUI, TRUE); bx += 124;
-        HWND hSelAll = CreateWindow(L"BUTTON", L"Select All",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, bx, by, 90, bh2, hwnd, (HMENU)ID_CONV_SELECTALL, hInst, NULL);
-        SendMessage(hSelAll, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        ThemedButtonAttach(mk(0, L"BUTTON", L"+ From Playlist", PB, ID_CONV_ADDPLAYLIST, g_fontUI, 0, 0), false);
+        ThemedButtonAttach(mk(0, L"BUTTON", L"+ Add Folder...", PB, ID_CONV_ADDFOLDER,   g_fontUI, 0, 0), false);
+        ThemedButtonAttach(mk(0, L"BUTTON", L"Remove Selected", PB, ID_CONV_REMOVE,      g_fontUI, 0, 0), false);
+        ThemedButtonAttach(mk(0, L"BUTTON", L"Select All",      PB, ID_CONV_SELECTALL,   g_fontUI, 0, 0), false);
 
-        int oy = 270;
-        HWND hLbl2 = CreateWindow(L"STATIC", L"Output Folder:",
-            WS_CHILD | WS_VISIBLE, 8, oy + 3, 100, 16, hwnd, (HMENU)IDC_STATIC, hInst, NULL);
-        SendMessage(hLbl2, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", g_convOutDir,
-            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_READONLY,
-            110, oy, cw - 210, 22, hwnd, (HMENU)ID_CONV_OUTDIR, hInst, NULL);
-        HWND hOutEd = GetDlgItem(hwnd, ID_CONV_OUTDIR);
-        SendMessage(hOutEd, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        HWND hBrowse = CreateWindow(L"BUTTON", L"Browse...",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, cw - 96, oy, 88, 26, hwnd, (HMENU)ID_CONV_BROWSE, hInst, NULL);
-        SendMessage(hBrowse, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        mk(0, L"STATIC", L"Output Folder:", LB, ID_CONV_LBL_OUTDIR, g_fontBold, 0, 0);
+        // Dark mode: ConvApplyTheme() removes the 3D client edge (drawn in light system
+        // colours) and WM_PAINT draws a theme-coloured border around the edit instead
+        mk(WS_EX_CLIENTEDGE, L"EDIT", g_convOutDir,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY, ID_CONV_OUTDIR, g_fontUI, 0, 0);
+        ThemedButtonAttach(mk(0, L"BUTTON", L"Browse...", PB, ID_CONV_BROWSE, g_fontUI, 0, 0), false);
 
-        int fo = 306;
-        HWND hLbl3 = CreateWindow(L"STATIC", L"Output Format:",
-            WS_CHILD | WS_VISIBLE, 8, fo + 3, 100, 16, hwnd, (HMENU)IDC_STATIC, hInst, NULL);
-        SendMessage(hLbl3, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        HWND hFmt = CreateWindow(L"COMBOBOX", NULL,
-            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 110, fo, 160, 120, hwnd, (HMENU)ID_CONV_FORMAT, hInst, NULL);
-        SendMessage(hFmt, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        // Combo boxes: the height passed here is the drop-down height; the layout only moves them
+        const DWORD CBX = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST;
+        mk(0, L"STATIC", L"Output Format:", LB, ID_CONV_LBL_FORMAT, g_fontBold, 0, 0);
+        HWND hFmt = mk(0, L"COMBOBOX", NULL, CBX, ID_CONV_FORMAT, g_fontUI, 160, 120);
         SendMessage(hFmt, CB_ADDSTRING, 0, (LPARAM)L"MP3 (MPEG Layer-3)");
         SendMessage(hFmt, CB_ADDSTRING, 0, (LPARAM)L"WAV (Uncompressed PCM)");
         SendMessage(hFmt, CB_ADDSTRING, 0, (LPARAM)L"FLAC (Lossless)");
@@ -11359,20 +13875,12 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         SendMessage(hFmt, CB_ADDSTRING, 0, (LPARAM)L"AAC / M4A");
         SendMessage(hFmt, CB_SETCURSEL, 0, 0);
 
-        HWND hLbl4 = CreateWindow(L"STATIC", L"Quality:",
-            WS_CHILD | WS_VISIBLE, 284, fo + 3, 52, 16, hwnd, (HMENU)IDC_STATIC, hInst, NULL);
-        SendMessage(hLbl4, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        HWND hQual = CreateWindow(L"COMBOBOX", NULL,
-            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 338, fo, 160, 120, hwnd, (HMENU)ID_CONV_QUALITY, hInst, NULL);
-        SendMessage(hQual, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        mk(0, L"STATIC", L"Quality:", LB, ID_CONV_LBL_QUALITY, g_fontBold, 0, 0);
+        mk(0, L"COMBOBOX", NULL, CBX, ID_CONV_QUALITY, g_fontUI, 160, 120);
         UpdateConvQuality(hwnd, 0); // populate quality options for MP3 (default)
 
-        HWND hLbl5 = CreateWindow(L"STATIC", L"Sample Rate:",
-            WS_CHILD | WS_VISIBLE, 510, fo + 3, 80, 16, hwnd, (HMENU)IDC_STATIC, hInst, NULL);
-        SendMessage(hLbl5, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        HWND hSR = CreateWindow(L"COMBOBOX", NULL,
-            WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST, 594, fo, 96, 150, hwnd, (HMENU)ID_CONV_SRATE, hInst, NULL);
-        SendMessage(hSR, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        mk(0, L"STATIC", L"Sample Rate:", LB, ID_CONV_LBL_SRATE, g_fontBold, 0, 0);
+        HWND hSR = mk(0, L"COMBOBOX", NULL, CBX, ID_CONV_SRATE, g_fontUI, 96, 150);
         SendMessage(hSR, CB_ADDSTRING, 0, (LPARAM)L"Original");
         SendMessage(hSR, CB_ADDSTRING, 0, (LPARAM)L"44.1 kHz");
         SendMessage(hSR, CB_ADDSTRING, 0, (LPARAM)L"48.0 kHz");
@@ -11380,33 +13888,22 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         SendMessage(hSR, CB_ADDSTRING, 0, (LPARAM)L"96.0 kHz");
         SendMessage(hSR, CB_SETCURSEL, 0, 0);
 
-        int optY = fo + 28;
-        HWND hNorm = CreateWindow(L"BUTTON", L"Normalize audio levels",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 8, optY, 150, 18, hwnd, (HMENU)ID_CONV_NORMALIZE, hInst, NULL);
-        SendMessage(hNorm, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        SetWindowTheme(hNorm, L"", L""); // themed checkboxes ignore WM_CTLCOLOR* — strip so dark mode text applies
-        HWND hMeta = CreateWindow(L"BUTTON", L"Copy metadata tags",
-            WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 170, optY, 150, 18, hwnd, (HMENU)ID_CONV_METADATA, hInst, NULL);
-        SendMessage(hMeta, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-        SetWindowTheme(hMeta, L"", L"");
+        HWND hNorm = mk(0, L"BUTTON", L"Normalize audio levels", PB, ID_CONV_NORMALIZE, g_fontUI, 0, 0);
+        ThemedButtonAttach(hNorm, true);
+        HWND hMeta = mk(0, L"BUTTON", L"Copy metadata tags", PB, ID_CONV_METADATA, g_fontUI, 0, 0);
+        ThemedButtonAttach(hMeta, true);
         SendMessage(hMeta, BM_SETCHECK, BST_CHECKED, 0);
 
-        int py = 362;
-        HWND hProg = CreateWindowEx(0, PROGRESS_CLASS, NULL,
-            WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 8, py, cw - 16, 20, hwnd, (HMENU)ID_CONV_PROGRESS, hInst, NULL);
+        HWND hProg = mk(0, PROGRESS_CLASS, NULL, WS_CHILD | WS_VISIBLE | PBS_SMOOTH, ID_CONV_PROGRESS, NULL, 0, 0);
         SendMessage(hProg, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
-        HWND hStat = CreateWindow(L"STATIC", L"Ready. Add files and select an output folder to begin.",
-            WS_CHILD | WS_VISIBLE | SS_LEFT, 8, 388, cw - 16, 30, hwnd, (HMENU)ID_CONV_STATUS, hInst, NULL);
-        SendMessage(hStat, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        mk(0, L"STATIC", L"Ready. Add files and select an output folder to begin.",
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, ID_CONV_STATUS, g_fontUI, 0, 0);
 
-        int bby2 = 420;
-        HWND hStart = CreateWindow(L"BUTTON", L"Start Conversion",
-            WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 8, bby2, 200, 32, hwnd, (HMENU)ID_CONV_START, hInst, NULL);
-        SendMessage(hStart, WM_SETFONT, (WPARAM)g_fontBold, TRUE);
-        HWND hClosC = CreateWindow(L"BUTTON", L"Close",
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, cw - 100, bby2, 92, 32, hwnd, (HMENU)ID_CONV_CLOSE, hInst, NULL);
-        SendMessage(hClosC, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+        ThemedButtonAttach(mk(0, L"BUTTON", L"Start Conversion", PB, ID_CONV_START, g_fontBold, 0, 0), false, true);   // default button
+        ThemedButtonAttach(mk(0, L"BUTTON", L"Close",            PB, ID_CONV_CLOSE, g_fontUI,   0, 0), false);
+
+        ConvApplyTheme(hwnd);   // dark/light styling of list, edit, combos, progress; then the layout
 
         // Pre-populate with current playlist (local files only — streams and
         // radio URLs can't be converted)
@@ -11429,6 +13926,7 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
     case WM_DROPFILES: {
         HDROP hd = (HDROP)wParam;
+        if (g_convRunning) { DragFinish(hd); return 0; }   // the queue is locked while converting
         UINT n = DragQueryFile(hd, 0xFFFFFFFF, NULL, 0);
         HWND hList = GetDlgItem(hwnd, ID_CONV_LIST);
         int added = 0;
@@ -11438,12 +13936,12 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             if (attr == INVALID_FILE_ATTRIBUTES) continue;
             if (attr & FILE_ATTRIBUTE_DIRECTORY) {
                 // Add all audio files in the dropped folder
-                wchar_t pat[MAX_PATH]; swprintf_s(pat, L"%s\\*.*", p);
+                wchar_t pat[MAX_PATH]; if (_snwprintf_s(pat, _countof(pat), _TRUNCATE, L"%s\\*.*", p) < 0) continue;
                 WIN32_FIND_DATA fd; HANDLE hf = FindFirstFile(pat, &fd);
                 if (hf != INVALID_HANDLE_VALUE) {
                     do {
                         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                            wchar_t full[MAX_PATH]; swprintf_s(full, L"%s\\%s", p, fd.cFileName);
+                            wchar_t full[MAX_PATH]; if (_snwprintf_s(full, _countof(full), _TRUNCATE, L"%s\\%s", p, fd.cFileName) < 0) continue;
                             if (IsAudio(full)) {
                                 bool dup = false;
                                 for (auto& ci : g_convItems) if (_wcsicmp(ci.path, full) == 0) { dup = true; break; }
@@ -11483,7 +13981,22 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             UpdateConvQuality(hwnd, fmt);
             break;
         }
+        if (HIWORD(wParam) != BN_CLICKED) break;   // the cases below act on clicks (and IDOK/IDCANCEL) only
+        if (g_convRunning) {
+            // The job's inputs are locked while converting (the controls are disabled too)
+            switch (LOWORD(wParam)) {
+            case ID_CONV_ADDPLAYLIST: case ID_CONV_ADDFOLDER: case ID_CONV_REMOVE: case ID_CONV_BROWSE:
+            case ID_CONV_NORMALIZE: case ID_CONV_METADATA:
+                return 0;
+            }
+        }
         switch (LOWORD(wParam)) {
+        case ID_CONV_NORMALIZE:
+        case ID_CONV_METADATA:
+            ThemedCheckToggle(GetDlgItem(hwnd, LOWORD(wParam)));   // owner-drawn: no auto-check
+            break;
+        // Enter on a focused push button is handled by the button itself (ThemedBtnSubclassProc,
+        // once per key press); Enter elsewhere sends IDOK, which does nothing here.
         case ID_CONV_ADDPLAYLIST: {
             HWND hList = GetDlgItem(hwnd, ID_CONV_LIST); int added = 0;
             for (auto& t : g_playlist) {
@@ -11505,13 +14018,13 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case ID_CONV_ADDFOLDER: {
             wchar_t folder[MAX_PATH] = {};
             if (PickFolder(hwnd, L"Select Folder to Add", folder, MAX_PATH)) {
-                wchar_t pat[MAX_PATH]; swprintf_s(pat, L"%s\\*.*", folder);
+                wchar_t pat[MAX_PATH]; if (_snwprintf_s(pat, _countof(pat), _TRUNCATE, L"%s\\*.*", folder) < 0) pat[0] = 0;
                 WIN32_FIND_DATA fd; HANDLE h = FindFirstFile(pat, &fd); int added = 0;
                 HWND hList = GetDlgItem(hwnd, ID_CONV_LIST);
                 if (h != INVALID_HANDLE_VALUE) {
                     do {
                         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                            wchar_t full[MAX_PATH]; swprintf_s(full, L"%s\\%s", folder, fd.cFileName);
+                            wchar_t full[MAX_PATH]; if (_snwprintf_s(full, _countof(full), _TRUNCATE, L"%s\\%s", folder, fd.cFileName) < 0) continue;
                             if (IsAudio(full)) {
                                 bool dup = false;
                                 for (auto& ci : g_convItems) if (_wcsicmp(ci.path, full) == 0) { dup = true; break; }
@@ -11553,7 +14066,23 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             break;
         }
         case ID_CONV_START: {
-            if (g_convRunning) { MessageBox(hwnd, L"Conversion already in progress.", L"Convert", MB_ICONWARNING); break; }
+            if (g_convRunning) {
+                // The button reads "Stop": cancel the run. The worker deletes the file it was
+                // writing and posts WM_CONV_DONE; Start stays unavailable until then, so a new
+                // run can never overlap the old worker.
+                if (g_convStopping) break;
+                // A Stop this soon after Start is the second half of a double-click or a
+                // bounced key, not a decision to cancel
+                if (GetTickCount() - g_convStartTick < GetDoubleClickTime()) break;
+                g_convStopping = true;
+                g_convAbort    = true;
+                HWND hStart = GetDlgItem(hwnd, ID_CONV_START);
+                // Focus to the list, not Close: a further Enter must not close the window
+                if (GetFocus() == hStart) SetFocus(GetDlgItem(hwnd, ID_CONV_LIST));
+                EnableWindow(hStart, FALSE);
+                SetDlgItemText(hwnd, ID_CONV_STATUS, L"Stopping...");
+                break;
+            }
             if (g_convItems.empty()) { MessageBox(hwnd, L"No files to convert.", L"Convert", MB_ICONWARNING); break; }
             if (!g_convOutDir[0]) { MessageBox(hwnd, L"Please select an output folder.", L"Convert", MB_ICONWARNING); break; }
 
@@ -11625,12 +14154,18 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 swprintf_s(arBuf, L" -ar %d", outSR);
                 wcsncat_s(d->qualArgs, arBuf, _TRUNCATE);
             }
+            // Drop tags when unchecked (ffmpeg copies them by default; native WAV never writes any)
+            if (!copyMeta && fmt != 1) wcsncat_s(d->qualArgs, L" -map_metadata -1", _TRUNCATE);
+            // An embedded cover is exposed as a video stream; OGG/M4A would re-encode it (Theora/H.264)
+            // or fail on it, so drop video for those outputs.
+            if (fmt == 3 || fmt == 4) wcsncat_s(d->qualArgs, L" -vn", _TRUNCATE);
 
+            d->gen           = InterlockedIncrement(&g_convGen);
             g_convAbort      = false;
             g_convRunning    = true;
             g_convStartTick  = GetTickCount();
-            EnableWindow(GetDlgItem(hwnd, ID_CONV_START), FALSE);
-            EnableWindow(GetDlgItem(hwnd, ID_CONV_CLOSE), FALSE);
+            g_convStopping   = false;
+            ConvSetRunningUI(hwnd, true);   // Start becomes Stop; the job's inputs are locked
             SendMessage(GetDlgItem(hwnd, ID_CONV_PROGRESS), PBM_SETPOS, 0, 0);
             SetDlgItemText(hwnd, ID_CONV_STATUS, L"Starting conversion...");
 
@@ -11638,26 +14173,33 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             g_convThread = CreateThread(NULL, 0, ConvThreadProc, d, 0, NULL);
             if (!g_convThread) {
                 g_convRunning = false;
-                EnableWindow(GetDlgItem(hwnd, ID_CONV_START), TRUE);
-                EnableWindow(GetDlgItem(hwnd, ID_CONV_CLOSE), TRUE);
+                ConvSetRunningUI(hwnd, false);
                 delete d;
+                SendMessage(GetDlgItem(hwnd, ID_CONV_PROGRESS), PBM_SETPOS, 0, 0);
+                SetDlgItemText(hwnd, ID_CONV_STATUS, L"Could not start the conversion.");
                 MessageBox(hwnd, L"Failed to start conversion thread.", L"Error", MB_ICONERROR);
             }
             break;
         }
         case ID_CONV_CLOSE:
-        case IDCANCEL:
-            if (g_convRunning) {
-                if (MessageBox(hwnd, L"A conversion is in progress. Abort and close?",
-                               L"Convert", MB_YESNO | MB_ICONWARNING) != IDYES) break;
-                g_convAbort = true;
+        case IDCANCEL:   // also Esc (IsDialogMessage) and the window's X (WM_CLOSE)
+            if (g_convAskingClose) break;   // the question below is already open
+            if (g_convRunning && !g_convStopping) {
+                // A run that ends while this is open only updates the status line
+                g_convAskingClose = true;
+                int answer = MessageBox(hwnd, L"A conversion is in progress. Abort and close?",
+                                        L"Convert", MB_YESNO | MB_ICONWARNING);
+                g_convAskingClose = false;
+                if (answer != IDYES) break;
             }
+            if (g_convRunning) g_convAbort = true;   // re-checked: it may have ended meanwhile
             DestroyWindow(hwnd);
             break;
         }
         break;
 
     case WM_CONV_PROGRESS: {
+        if (g_convStopping) return 0;   // keep "Stopping..." until WM_CONV_DONE
         int pct       = (int)wParam;
         int fileIdx   = (int)LOWORD(lParam);
         int fileTotal = (int)HIWORD(lParam);
@@ -11679,22 +14221,62 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     case WM_CONV_DONE: {
         int ok    = (int)wParam;
         int total = (int)lParam;
-        SendMessage(GetDlgItem(hwnd, ID_CONV_PROGRESS), PBM_SETPOS, 100, 0);
-        wchar_t sb[128];
-        if (g_convAbort)
-            swprintf_s(sb, ARRAYSIZE(sb), L"Conversion cancelled. %d of %d file(s) completed.", ok, total);
-        else
-            swprintf_s(sb, ARRAYSIZE(sb), L"Done. %d of %d file(s) converted successfully.", ok, total);
-        SetDlgItemText(hwnd, ID_CONV_STATUS, sb);
-        EnableWindow(GetDlgItem(hwnd, ID_CONV_START), TRUE);
-        EnableWindow(GetDlgItem(hwnd, ID_CONV_CLOSE), TRUE);
+        bool stopped = g_convStopping || g_convAbort;
         if (g_convThread) { CloseHandle(g_convThread); g_convThread = NULL; }
-        g_convRunning = false;
-        MessageBox(hwnd, sb, L"Convert",
-            g_convAbort ? MB_ICONWARNING : MB_ICONINFORMATION);
+        g_convRunning  = false;
+        g_convStopping = false;
+        ConvSetRunningUI(hwnd, false);   // "Start Conversion" again, inputs unlocked
+        wchar_t sb[128];
+        if (stopped) {
+            // Stopped by the user: just say so, no popup
+            swprintf_s(sb, ARRAYSIZE(sb), L"Stopped. %d of %d file(s) converted.", ok, total);
+            SetDlgItemText(hwnd, ID_CONV_STATUS, sb);
+            SendMessage(GetDlgItem(hwnd, ID_CONV_PROGRESS), PBM_SETPOS, 0, 0);
+            return 0;
+        }
+        SendMessage(GetDlgItem(hwnd, ID_CONV_PROGRESS), PBM_SETPOS, 100, 0);
+        swprintf_s(sb, ARRAYSIZE(sb), L"Done. %d of %d file(s) converted successfully.", ok, total);
+        SetDlgItemText(hwnd, ID_CONV_STATUS, sb);
+        if (g_convAskingClose) return 0;   // no popup on top of the "Abort and close?" question
+        MessageBox(hwnd, sb, L"Convert", MB_ICONINFORMATION);
         // Reset progress bar after the popup is dismissed
         SendMessage(GetDlgItem(hwnd, ID_CONV_PROGRESS), PBM_SETPOS, 0, 0);
         return 0;
+    }
+    case WM_SIZE:
+        if (wParam != SIZE_MINIMIZED) ConvLayout(hwnd);
+        return 0;
+    case WM_GETMINMAXINFO: {
+        // The default client size is the minimum, so the controls never overlap
+        RECT r = { 0, 0, CONV_MIN_CW, CONV_MIN_CH };
+        AdjustWindowRectEx(&r, (DWORD)GetWindowLongPtr(hwnd, GWL_STYLE), FALSE,
+                           (DWORD)GetWindowLongPtr(hwnd, GWL_EXSTYLE));
+        MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+        mmi->ptMinTrackSize.x = r.right - r.left;
+        mmi->ptMinTrackSize.y = r.bottom - r.top;
+        return 0;
+    }
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        if (g_darkMode) {
+            // Borders of the output-folder edit and the file list (dark mode only)
+            HBRUSH bb = CreateSolidBrush(g_theme.btnBorder);
+            if (!IsRectEmpty(&g_convOutFrame))  FrameRect(dc, &g_convOutFrame, bb);
+            if (!IsRectEmpty(&g_convListFrame)) FrameRect(dc, &g_convListFrame, bb);
+            DeleteObject(bb);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_DRAWITEM: {
+        const DRAWITEMSTRUCT* dis = (const DRAWITEMSTRUCT*)lParam;
+        if (dis->CtlType != ODT_BUTTON) break;
+        if (dis->CtlID == ID_CONV_NORMALIZE || dis->CtlID == ID_CONV_METADATA)
+            ThemedCheckPaint(dis);
+        else
+            ThemedButtonPaint(dis);   // default ring: focused push button, else Start
+        return TRUE;
     }
     case WM_ERASEBKGND: {
         HDC dc = (HDC)wParam; RECT rc; GetClientRect(hwnd, &rc);
@@ -11702,35 +14284,52 @@ static LRESULT CALLBACK ConvertWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     }
     case WM_CTLCOLORSTATIC:
     case WM_CTLCOLOREDIT: {
+        // Also asked for by a disabled combo box's closed field: dim its text
         HDC dc = (HDC)wParam;
-        SetTextColor(dc, g_theme.text);
+        bool enabled = !lParam || IsWindowEnabled((HWND)lParam);
+        SetTextColor(dc, enabled ? g_theme.text : (g_darkMode ? g_theme.textDim : GetSysColor(COLOR_GRAYTEXT)));
         SetBkColor(dc, g_theme.bg);
         return (LRESULT)g_brBg;
     }
     case WM_CTLCOLORLISTBOX: {
+        // File list, the combo boxes' drop-down lists and their closed fields
         HDC dc = (HDC)wParam;
         SetTextColor(dc, g_theme.text);
         SetBkColor(dc, g_theme.bgList);
         return (LRESULT)g_brList;
     }
-    case WM_KEYDOWN: if (wParam == VK_ESCAPE && !g_convRunning) DestroyWindow(hwnd); break;
+    case WM_CONV_THEME:
+        g_convThemePending = false;
+        ConvApplyTheme(hwnd);
+        return 0;
+    case WM_THEMECHANGED:
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+        // System theme change: the controls handle it too (the progress bar puts its edge
+        // back); re-apply our styling after them
+        if (!g_convThemePending) { g_convThemePending = true; PostMessage(hwnd, WM_CONV_THEME, 0, 0); }
+        break;
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) SendMessage(hwnd, WM_COMMAND, IDCANCEL, 0);   // same as Close
+        break;
     case WM_DESTROY:
         g_convAbort = true;
+        InterlockedIncrement(&g_convGen); // a worker that outlives the wait below stays cancelled
         if (g_convThread) {
             WaitForSingleObject(g_convThread, 8000);
             CloseHandle(g_convThread);
             g_convThread = NULL;
         }
-        g_convRunning = false;
+        g_convRunning  = false;
+        g_convStopping = false;
+        g_convAskingClose = false;
+        g_convThemePending = false;
+        g_convOutFrame  = RECT{};
+        g_convListFrame = RECT{};
         g_hwndConvert = NULL;
         break;
     case WM_CLOSE:
-        if (g_convRunning) {
-            if (MessageBox(hwnd, L"A conversion is in progress. Abort and close?",
-                           L"Convert", MB_YESNO | MB_ICONWARNING) != IDYES) return 0;
-            g_convAbort = true;
-        }
-        DestroyWindow(hwnd);
+        SendMessage(hwnd, WM_COMMAND, IDCANCEL, 0);   // asks first if a conversion is running
         return 0;
     }
     return DefWindowProc(hwnd, msg, wParam, lParam);
@@ -12034,9 +14633,12 @@ static void SmtcInit(HWND hwnd)
             winrt::Windows::Media::SystemMediaTransportControls const&,
             winrt::Windows::Media::SystemMediaTransportControlsButtonPressedEventArgs const& args) {
             switch (args.Button()) {
+            // Discrete commands (headsets, remotes), not a toggle: only act when the state differs
             case winrt::Windows::Media::SystemMediaTransportControlsButton::Play:
+                PostMessage(g_hwnd, WM_COMMAND, ID_BTN_PLAYPAUSE, 0);
+                break;
             case winrt::Windows::Media::SystemMediaTransportControlsButton::Pause:
-                PostMessage(g_hwnd, WM_COMMAND, IDM_PLAY_PLAYPAUSE, 0);
+                PostMessage(g_hwnd, WM_COMMAND, ID_BTN_PAUSE, 0);
                 break;
             case winrt::Windows::Media::SystemMediaTransportControlsButton::Next:
                 PostMessage(g_hwnd, WM_COMMAND, IDM_PLAY_NEXT, 0);
@@ -12078,6 +14680,7 @@ static void SmtcUpdateMetadata()
     if (!g_smtc) return;
     try {
         auto updater = g_smtc.DisplayUpdater();
+        updater.ClearAll(); // drop the previous track's thumbnail (it is only set again when the new track has art)
         updater.Type(winrt::Windows::Media::MediaPlaybackType::Music);
         auto props = updater.MusicProperties();
 
@@ -12100,9 +14703,12 @@ static void SmtcUpdateMetadata()
             return;
         }
 
-        if (g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size()) {
+        // The cursor row, or the playing track's own record when the visible list lacks it
+        const Track* smtcT = (g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size())
+            ? &g_playlist[g_currentIndex] : (g_nowPlaying.valid ? &g_nowPlaying.t : NULL);
+        if (smtcT) {
             // Parse display name: try "Artist - Title" format
-            const wchar_t* display = g_playlist[g_currentIndex].display;
+            const wchar_t* display = smtcT->display;
             const wchar_t* sep = wcsstr(display, L" - ");
             if (sep) {
                 std::wstring artist(display, sep);
@@ -12124,7 +14730,7 @@ static void SmtcUpdateMetadata()
             // Try to load album artwork from embedded ID3
             // Open a temporary BASS stream just for tag reading
             HSTREAM tagStream = BASS_StreamCreateFile(FALSE,
-                g_playlist[g_currentIndex].path, 0, 0,
+                smtcT->path, 0, 0,
                 BASS_UNICODE | BASS_STREAM_DECODE);
             if (tagStream) {
                 const void* id3v2 = BASS_ChannelGetTags(tagStream, BASS_TAG_ID3V2);
@@ -12151,8 +14757,14 @@ static void SmtcUpdateMetadata()
                                 while (fp < p + fsize && *fp) fp++;
                                 if (fp < p + fsize) fp++; // skip null after mime
                                 if (fp < p + fsize) fp++; // picture type
-                                while (fp < p + fsize && *fp) fp++;
-                                if (fp < p + fsize) fp++; // skip null after description
+                                if (p[0] == 1 || p[0] == 2) {
+                                    // UTF-16 description: 2-byte units, terminated by 00 00
+                                    while (fp + 1 < p + fsize && (fp[0] | fp[1])) fp += 2;
+                                    fp = (fp + 2 <= p + fsize) ? fp + 2 : p + fsize;
+                                } else {
+                                    while (fp < p + fsize && *fp) fp++;
+                                    if (fp < p + fsize) fp++; // skip null after description
+                                }
                                 DWORD imgSize = (DWORD)(p + fsize - fp);
                                 if (imgSize > 0) {
                                     // Determine content type
@@ -12202,6 +14814,1024 @@ static void SmtcCleanup()
 }
 
 // ============================================================
+//  Artwork View (EXPERIMENTAL) — MusicBee-style compact player.
+//  The album cover sits centered on an ambient background that is
+//  sampled from the artwork itself: a tiny decode of the cover is
+//  darkened and stretched across the window with HALFTONE smoothing,
+//  which acts as a big cheap gaussian-style blur (Samsung-Music
+//  style glow, but darker). Minimal transport + seek at the bottom.
+//  Gate: Options -> Display -> Experimental. If the app is closed
+//  while in this view, the next launch starts DIRECTLY in it — no
+//  main-window flash first (the MusicBee complaint this answers).
+// ============================================================
+static HBITMAP s_avCover    = NULL;      // large cover decode (512 px)
+static HBITMAP s_avAmbient  = NULL;      // blurred+darkened decode (ambient source)
+static wchar_t s_avPath[1024] = L"";     // track the loaded artwork belongs to
+static bool    s_avSeekDrag = false;
+static bool    s_avVolDrag  = false;
+static double  s_avDragFrac = 0.0;
+static HFONT   s_avFontTitle = NULL, s_avFontSub = NULL, s_avFontGlyph = NULL;
+static ULONGLONG s_avVolFlash = 0;       // show volume % briefly after wheel/drag
+// Track-change crossfade: last painted frame fades out over the new one
+static HBITMAP s_avPrevFrame = NULL;
+static int     s_avPrevW = 0, s_avPrevH = 0;
+static ULONGLONG s_avTransStart = 0;
+static int     s_avTimerMs = 200;        // adaptive repaint cadence
+// Borderless fullscreen + auto-hiding controls
+static bool    s_avFull = false;
+static DWORD   s_avSavedStyle = 0;
+static RECT    s_avSavedRect = {};
+static float   s_avCtlAlpha = 255.0f;    // controls opacity (fullscreen fade)
+static ULONGLONG s_avLastMouse = 0;
+static HBITMAP s_avCtlBmp = NULL;        // controls compositing surface
+static int     s_avCtlW = 0, s_avCtlH = 0;
+// Ambient + cover pre-stretched to the current window size. The HALFTONE
+// stretches are the expensive part of a frame, yet their result changes only
+// a few times per second (ambient drift) or on resize (cover) while the view
+// repaints at 25 fps — so the frames in between just BitBlt these.
+static HBITMAP s_avBgBmp = NULL;         // stretched ambient (client size)
+static int     s_avBgW = 0, s_avBgH = 0, s_avBgOx = 0, s_avBgOy = 0, s_avBgSrc = 0;
+static HBITMAP s_avCovBmp = NULL;        // scaled cover (s_avCovW square, 0 = not rendered)
+static int     s_avCovW = 0;
+#define AV_CTL_H 92                      // height of the fading controls strip
+#define AV_AMBIENT_PX  96                // ambient source resolution (pre-blur)
+#define AV_TRANS_MS    450               // crossfade duration
+#define AV_ART_WAIT_MS 10000             // stream tracks: how long to keep looking for artwork
+
+// Stream artwork (radio, Sets.LIVE, direct links). State of the current path:
+// 0 = not a stream, 1 = looking, 2 = real artwork loaded, 3 = gave up.
+static int       s_avArtState = 0;
+static ULONGLONG s_avArtStart = 0;
+static bool      s_avArtStop  = false;   // cover is only the list thumbnail stretched up
+static unsigned  s_avGen = 0;            // bumped whenever the art is freed (path change / view closed)
+static bool      s_avFetchBusy = false;  // one worker fetch in flight (UI thread only)
+static bool      s_avFetchTried = false; // a fetch was already started for this path
+struct AvArtJob { std::wstring key; unsigned gen; HBITMAP cover; HBITMAP amb; };
+
+static void CloseArtView();              // defined below
+
+static void AvFreeBitmaps()
+{
+    if (s_avCover)   { DeleteObject(s_avCover);   s_avCover = NULL; }
+    if (s_avAmbient) { DeleteObject(s_avAmbient); s_avAmbient = NULL; }
+    // the pre-stretched copies belong to the art just freed
+    if (s_avBgBmp)   { DeleteObject(s_avBgBmp);   s_avBgBmp = NULL; }
+    if (s_avCovBmp)  { DeleteObject(s_avCovBmp);  s_avCovBmp = NULL; }
+}
+
+static void AvFreeArt()
+{
+    AvFreeBitmaps();
+    s_avPath[0] = 0;
+    s_avArtState = 0; s_avArtStop = false; s_avFetchTried = false;
+    s_avGen++;       // results of fetches started for the old path are stale now
+}
+
+// Blur (repeated box blur ~ gaussian) and darken a square 32bpp bitmap in
+// place. Blurring the 96px source BEFORE the HALFTONE upscale removes the
+// pixelated look entirely — the stretch then only interpolates an already
+// smooth color field.
+static void AvBlurDarkenBitmap(HBITMAP bm, int size, int radius, int passes, float mul)
+{
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = size; bi.bmiHeader.biHeight = size;  // bottom-up in+out: net no flip
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    std::vector<BYTE> px((size_t)size * size * 4), tmp((size_t)size * size * 4);
+    HDC dc = GetDC(NULL);
+    if (GetDIBits(dc, bm, 0, size, px.data(), &bi, DIB_RGB_COLORS)) {
+        auto blurAxis = [size, radius](std::vector<BYTE>& src, std::vector<BYTE>& dst, bool horiz) {
+            for (int y = 0; y < size; y++) {
+                for (int x = 0; x < size; x++) {
+                    int sB = 0, sG = 0, sR = 0, cnt = 0;
+                    for (int k = -radius; k <= radius; k++) {
+                        int xx = horiz ? x + k : x;
+                        int yy = horiz ? y : y + k;
+                        if (xx < 0 || xx >= size || yy < 0 || yy >= size) continue;
+                        const BYTE* q = &src[((size_t)yy * size + xx) * 4];
+                        sB += q[0]; sG += q[1]; sR += q[2]; cnt++;
+                    }
+                    BYTE* d = &dst[((size_t)y * size + x) * 4];
+                    d[0] = (BYTE)(sB / cnt); d[1] = (BYTE)(sG / cnt);
+                    d[2] = (BYTE)(sR / cnt); d[3] = 255;
+                }
+            }
+        };
+        for (int p = 0; p < passes; p++) {
+            blurAxis(px, tmp, true);
+            blurAxis(tmp, px, false);
+        }
+        for (size_t i = 0; i < px.size(); i += 4) {
+            px[i]     = (BYTE)(px[i]     * mul);
+            px[i + 1] = (BYTE)(px[i + 1] * mul);
+            px[i + 2] = (BYTE)(px[i + 2] * mul);
+        }
+        SetDIBits(dc, bm, 0, size, px.data(), &bi, DIB_RGB_COLORS);
+    }
+    ReleaseDC(NULL, dc);
+}
+
+static float AvBrightMul()
+{
+    static const float m[3] = { 0.20f, 0.34f, 0.52f };
+    return m[max(0, min(2, g_avBright))];
+}
+
+// (Re)load cover + ambient bitmaps for the given track path
+static void AvLoadArt(const wchar_t* path)
+{
+    AvFreeArt();
+    if (!path || !path[0]) return;
+    wcsncpy_s(s_avPath, path, _TRUNCATE);
+    if (IsUrlPath(path)) {          // streams/radio: AvPollUrlArt fills in the artwork
+        s_avArtState = 1; s_avArtStart = GetTickCount64();
+        return;
+    }
+    s_avCover = LoadThumbFromFile(path, 512);
+    if (s_avCover) {
+        s_avAmbient = LoadThumbFromFile(path, AV_AMBIENT_PX);
+        if (s_avAmbient) AvBlurDarkenBitmap(s_avAmbient, AV_AMBIENT_PX, 7, 3, AvBrightMul());
+    }
+}
+
+// Last painted frame -> s_avPrevFrame, so the next paint crossfades from it
+static void AvSnapshotFrame(HWND hwnd)
+{
+    RECT rc; GetClientRect(hwnd, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return;
+    HDC wdc = GetDC(hwnd);
+    HDC m = CreateCompatibleDC(wdc);
+    HBITMAP bm = CreateCompatibleBitmap(wdc, rc.right, rc.bottom);
+    HBITMAP o = (HBITMAP)SelectObject(m, bm);
+    BitBlt(m, 0, 0, rc.right, rc.bottom, wdc, 0, 0, SRCCOPY);
+    SelectObject(m, o); DeleteDC(m); ReleaseDC(hwnd, wdc);
+    if (s_avPrevFrame) DeleteObject(s_avPrevFrame);
+    s_avPrevFrame = bm; s_avPrevW = rc.right; s_avPrevH = rc.bottom;
+    s_avTransStart = GetTickCount64();
+}
+
+// Replace the shown artwork (takes ownership of both bitmaps: 512 px cover, 96 px
+// ambient source). snapHwnd != NULL fades from the current frame.
+static void AvInstallArt(HBITMAP cover, HBITMAP amb, HWND snapHwnd)
+{
+    if (snapHwnd) AvSnapshotFrame(snapHwnd);
+    AvFreeBitmaps();
+    s_avCover = cover;
+    s_avAmbient = amb;
+    if (s_avAmbient) AvBlurDarkenBitmap(s_avAmbient, AV_AMBIENT_PX, 7, 3, AvBrightMul());
+}
+
+// Square px x px copy of a bitmap (HALFTONE), or NULL
+static HBITMAP AvStretchCopy(HBITMAP src, int px)
+{
+    BITMAP bi = {};
+    if (!GetObject(src, sizeof(bi), &bi) || bi.bmWidth <= 0 || bi.bmHeight <= 0) return NULL;
+    HDC sdc = GetDC(NULL);
+    HDC a = CreateCompatibleDC(sdc), b = CreateCompatibleDC(sdc);
+    HBITMAP dst = CreateCompatibleBitmap(sdc, px, px), out = NULL;
+    if (dst) {
+        HBITMAP oa = (HBITMAP)SelectObject(a, src), ob = (HBITMAP)SelectObject(b, dst);
+        SetStretchBltMode(b, HALFTONE); SetBrushOrgEx(b, 0, 0, NULL);
+        if (StretchBlt(b, 0, 0, px, px, a, 0, 0, bi.bmWidth, bi.bmHeight, SRCCOPY)) out = dst;
+        SelectObject(a, oa); SelectObject(b, ob);
+        if (!out) DeleteObject(dst);
+    }
+    DeleteDC(a); DeleteDC(b); ReleaseDC(NULL, sdc);
+    return out;
+}
+
+// Worker thread: open the stream URL and decode its embedded artwork, exactly like
+// ThumbUrlThread but at cover size (the UI thread never waits on the network).
+static DWORD WINAPI AvArtThread(LPVOID param)
+{
+    AvArtJob* j = (AvArtJob*)param;
+    HRESULT hrCo = CoInitializeEx(NULL, COINIT_MULTITHREADED);   // WIC decode needs COM on this thread
+    int uLen = WideCharToMultiByte(CP_UTF8, 0, j->key.c_str(), -1, NULL, 0, NULL, NULL);
+    std::string url8(uLen, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, j->key.c_str(), -1, &url8[0], uLen, NULL, NULL);
+    BASS_SetConfig(BASS_CONFIG_NET_TIMEOUT, 8000);
+    HSTREAM st = BASS_StreamCreateURL(url8.c_str(), 0, 0, NULL, NULL);
+    if (st) {
+        j->cover = LoadEmbeddedArtworkSized(st, 512, false);
+        if (j->cover) j->amb = LoadEmbeddedArtworkSized(st, AV_AMBIENT_PX, false);
+        BASS_StreamFree(st);
+    }
+    if (SUCCEEDED(hrCo)) CoUninitialize();
+    if (!g_hwnd || !PostMessage(g_hwnd, WM_AV_ART_READY, (WPARAM)j, 0)) {   // app shutting down
+        if (j->cover) DeleteObject(j->cover);
+        if (j->amb) DeleteObject(j->amb);
+        delete j;
+    }
+    return 0;
+}
+
+// WM_AV_ART_READY (UI thread): take the fetched artwork if it still belongs to the
+// shown track, otherwise free it
+static void AvOnArtFetched(AvArtJob* j)
+{
+    if (!j) return;
+    s_avFetchBusy = false;
+    if (j->cover && g_hwndArtView && IsWindow(g_hwndArtView) && j->gen == s_avGen &&
+        s_avArtState != 2 && _wcsicmp(j->key.c_str(), s_avPath) == 0) {
+        AvInstallArt(j->cover, j->amb, g_hwndArtView);
+        j->cover = j->amb = NULL;
+        s_avArtState = 2; s_avArtStop = false;
+    }
+    if (j->cover) DeleteObject(j->cover);
+    if (j->amb) DeleteObject(j->amb);
+    delete j;
+}
+
+// Art view timer, stream paths only: the stream connects asynchronously, so keep
+// looking for artwork for a few seconds. Sources, in order: the playing stream's own
+// tags (no network), a worker fetch, and meanwhile the list's thumbnail stretched up.
+// justChanged = the path changed this very tick (the crossfade is already set up).
+static void AvPollUrlArt(HWND hwnd, bool justChanged)
+{
+    if (s_avArtState != 1 || !s_avPath[0]) return;
+    HWND snap = justChanged ? NULL : hwnd;
+    HSTREAM st = g_decStream ? g_decStream : currentStream;
+    if (st) {
+        HBITMAP c = LoadEmbeddedArtworkSized(st, 512, false);   // keepRaw=false: Info dialog globals untouched
+        if (c) {
+            AvInstallArt(c, LoadEmbeddedArtworkSized(st, AV_AMBIENT_PX, false), snap);
+            s_avArtState = 2; s_avArtStop = false;
+            return;
+        }
+    }
+    auto it = g_thumbCache.find(s_avPath);
+    bool listArt  = it != g_thumbCache.end() && it->second && it->second != (HBITMAP)1;
+    bool listNone = it != g_thumbCache.end() && !it->second;
+    if (listArt && !s_avArtStop) {
+        HBITMAP c = AvStretchCopy(it->second, 512);
+        if (c) { AvInstallArt(c, AvStretchCopy(it->second, AV_AMBIENT_PX), snap); s_avArtStop = true; }
+    }
+    // connected stream without artwork: another connection would see the same tags,
+    // unless the list found some (then fetch a sharper one than its thumbnail)
+    if (st && !s_avArtStop && listNone) { s_avArtState = 3; return; }
+    if (!s_avFetchBusy && !s_avFetchTried && (!st || s_avArtStop)) {
+        AvArtJob* j = new AvArtJob{ s_avPath, s_avGen, NULL, NULL };
+        HANDLE th = CreateThread(NULL, 0, AvArtThread, j, 0, NULL);
+        s_avFetchTried = true;
+        if (th) { CloseHandle(th); s_avFetchBusy = true; }
+        else delete j;
+    }
+    if (GetTickCount64() - s_avArtStart > AV_ART_WAIT_MS && !s_avFetchBusy)
+        s_avArtState = 3;
+}
+
+
+struct AvLayout {
+    RECT cover, seek, btnPrev, btnPlay, btnNext, btnExpand, btnGear, vol;
+    RECT btnFull;
+    int titleY, subY;
+};
+static void AvComputeLayout(const RECT& rc, AvLayout& L)
+{
+    int W = rc.right, H = rc.bottom;
+    const int ctlH = 92;                        // seek + buttons block
+    int availH = H - ctlH - 66;                 // 66 = title/sub area
+    int side = min(W - 56, availH);
+    if (side < 48) side = 48;
+    int cx = W / 2;
+    L.cover = { cx - side / 2, 20, cx + side / 2, 20 + side };
+    L.titleY = L.cover.bottom + 12;
+    L.subY   = L.titleY + 26;
+    int seekY = H - 64;
+    L.seek = { 60, seekY, W - 60, seekY + 5 };
+    int by = H - 44, bh = 28;
+    L.btnPlay   = { cx - 18, by, cx + 18, by + bh };
+    L.btnPrev   = { cx - 70, by, cx - 34, by + bh };
+    L.btnNext   = { cx + 34, by, cx + 70, by + bh };
+    L.btnGear   = { 10, by, 38, by + bh };
+    // volume slider between the gear and the transport block (shrinks on
+    // narrow windows; hidden below 40px of track width)
+    int volRight = min(120, cx - 78);
+    L.vol = { 46, by + bh / 2 - 2, max(48, volRight), by + bh / 2 + 3 };
+    // right cluster: fullscreen, expand
+    L.btnExpand = { W - 38, by, W - 10, by + bh };
+    L.btnFull   = { W - 72, by, W - 44, by + bh };
+}
+
+// Draw the whole controls strip (seek bar, times, transport, gear, volume,
+// shuffle/repeat, fullscreen). Rendered either straight into the frame or —
+// during the fullscreen auto-hide fade — into a strip that gets alpha-blended.
+static void AvDrawControls(HDC dc, const RECT& rc, const AvLayout& L)
+{
+    int W = rc.right;
+    COLORREF accent = RGB(0x1E, 0x78, 0xD2);
+    COLORREF gc     = RGB(222, 222, 228);
+    COLORREF dim    = RGB(150, 150, 160);
+    double len = (currentStream && !g_radioPlaying) ? GetTrackLength() : 0;
+    double pos = (currentStream && !g_radioPlaying) ? GetPlayPos() : 0;
+    SetBkMode(dc, TRANSPARENT);
+
+    // ── Seek bar ──
+    {
+        HBRUSH tb = CreateSolidBrush(RGB(58, 58, 66));
+        FillRect(dc, (RECT*)&L.seek, tb); DeleteObject(tb);
+        // Direct stream: downloaded part as a ghost band under the fill (same
+        // test and colour as the main seekbar; this view is always dark)
+        double bf = GetBufferedFrac();
+        int bw = (bf >= 0) ? (int)((L.seek.right - L.seek.left) * bf) : 0;
+        if (bw > 0) {
+            RECT br2 = { L.seek.left, L.seek.top, L.seek.left + bw, L.seek.bottom };
+            HBRUSH bb2 = CreateSolidBrush(GetBufferedColor(true));
+            FillRect(dc, &br2, bb2); DeleteObject(bb2);
+        }
+        double frac = 0;
+        if (g_radioPlaying) frac = 1.0;                     // LIVE = full bar
+        else if (s_avSeekDrag) frac = s_avDragFrac;
+        else if (len > 0) frac = pos / len;
+        if (frac < 0) frac = 0; if (frac > 1) frac = 1;
+        int fw = (int)((L.seek.right - L.seek.left) * frac);
+        if (fw > 0) {
+            RECT fr = { L.seek.left, L.seek.top, L.seek.left + fw, L.seek.bottom };
+            HBRUSH fb = CreateSolidBrush(accent);
+            FillRect(dc, &fr, fb); DeleteObject(fb);
+        }
+        // times — vertically centered ON the bar's center line
+        int scy = (L.seek.top + L.seek.bottom) / 2;
+        SetTextColor(dc, RGB(170, 170, 180));
+        HFONT ofS = (HFONT)SelectObject(dc, s_avFontSub);
+        wchar_t tbuf[32];
+        RECT ltr = { 8, scy - 9, L.seek.left - 8, scy + 9 };
+        RECT rtr = { L.seek.right + 8, scy - 9, W - 8, scy + 9 };
+        if (g_radioPlaying) {
+            DrawText(dc, L"LIVE", -1, &ltr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        } else if (currentStream) {
+            FormatTime(s_avSeekDrag ? s_avDragFrac * len : pos, tbuf, _countof(tbuf));
+            DrawText(dc, tbuf, -1, &ltr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            FormatTime(len, tbuf, _countof(tbuf));
+            DrawText(dc, tbuf, -1, &rtr, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        }
+        SelectObject(dc, ofS);
+    }
+
+    // ── Transport + icons ──
+    bool playing = currentStream && BASS_ChannelIsActive(currentStream) == BASS_ACTIVE_PLAYING;
+    int cy = (L.btnPlay.top + L.btnPlay.bottom) / 2;
+    // prev  |<
+    int pcx = (L.btnPrev.left + L.btnPrev.right) / 2;
+    { RECT b = { pcx - 7, cy - 6, pcx - 5, cy + 7 }; HBRUSH br = CreateSolidBrush(gc); FillRect(dc, &b, br); DeleteObject(br); }
+    TriLeft(dc, pcx + 3, cy, 6, gc);
+    // play / pause
+    int ccx = (L.btnPlay.left + L.btnPlay.right) / 2;
+    if (playing) {
+        RECT b1 = { ccx - 6, cy - 8, ccx - 2, cy + 9 };
+        RECT b2 = { ccx + 2, cy - 8, ccx + 6, cy + 9 };
+        HBRUSH br = CreateSolidBrush(gc);
+        FillRect(dc, &b1, br); FillRect(dc, &b2, br); DeleteObject(br);
+    } else {
+        TriRight(dc, ccx, cy, 8, gc);
+    }
+    // next  >|
+    int ncx = (L.btnNext.left + L.btnNext.right) / 2;
+    TriRight(dc, ncx - 3, cy, 6, gc);
+    { RECT b = { ncx + 5, cy - 6, ncx + 7, cy + 7 }; HBRUSH br = CreateSolidBrush(gc); FillRect(dc, &b, br); DeleteObject(br); }
+    // gear glyph (shuffle/repeat live inside the gear menu)
+    HFONT ogf = (HFONT)SelectObject(dc, s_avFontGlyph);
+    SetTextColor(dc, RGB(170, 170, 180));
+    DrawText(dc, L"⚙", -1, (RECT*)&L.btnGear, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, ogf);
+    (void)dim;
+    // fullscreen: corner brackets (accent while active)
+    {
+        int fcx = (L.btnFull.left + L.btnFull.right) / 2;
+        int fcy = (L.btnFull.top + L.btnFull.bottom) / 2;
+        HPEN fp = CreatePen(PS_SOLID, 1, s_avFull ? accent : RGB(160, 160, 170));
+        HPEN ofp = (HPEN)SelectObject(dc, fp);
+        int r = 6;
+        MoveToEx(dc, fcx - r, fcy - r + 4, NULL); LineTo(dc, fcx - r, fcy - r); LineTo(dc, fcx - r + 5, fcy - r);
+        MoveToEx(dc, fcx + r - 4, fcy - r, NULL); LineTo(dc, fcx + r, fcy - r); LineTo(dc, fcx + r, fcy - r + 5);
+        MoveToEx(dc, fcx - r, fcy + r - 4, NULL); LineTo(dc, fcx - r, fcy + r); LineTo(dc, fcx - r + 5, fcy + r);
+        MoveToEx(dc, fcx + r - 4, fcy + r, NULL); LineTo(dc, fcx + r, fcy + r); LineTo(dc, fcx + r, fcy + r - 5);
+        SelectObject(dc, ofp); DeleteObject(fp);
+    }
+    // expand (back to full player): restore-window style double square
+    {
+        int ecx = (L.btnExpand.left + L.btnExpand.right) / 2;
+        HPEN ep = CreatePen(PS_SOLID, 1, RGB(160, 160, 170));
+        HPEN oep = (HPEN)SelectObject(dc, ep);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, ecx - 3, cy - 6, ecx + 6, cy + 3);
+        Rectangle(dc, ecx - 6, cy - 3, ecx + 3, cy + 6);
+        SelectObject(dc, oep); DeleteObject(ep);
+    }
+    // volume slider (draggable; wheel works too)
+    if (L.vol.right - L.vol.left >= 40) {
+        HBRUSH vt = CreateSolidBrush(RGB(58, 58, 66));
+        FillRect(dc, (RECT*)&L.vol, vt); DeleteObject(vt);
+        int vw = L.vol.right - L.vol.left;
+        int fx = L.vol.left + (int)(vw * currentVolume + 0.5f);
+        RECT vf = { L.vol.left, L.vol.top, fx, L.vol.bottom };
+        HBRUSH vb = CreateSolidBrush(accent);
+        FillRect(dc, &vf, vb); DeleteObject(vb);
+        HBRUSH kb = CreateSolidBrush(RGB(228, 228, 234));
+        HPEN   kp = CreatePen(PS_SOLID, 1, RGB(228, 228, 234));
+        HBRUSH okb = (HBRUSH)SelectObject(dc, kb);
+        HPEN   okp = (HPEN)SelectObject(dc, kp);
+        int kcy = (L.vol.top + L.vol.bottom) / 2;
+        Ellipse(dc, fx - 4, kcy - 4, fx + 5, kcy + 5);
+        SelectObject(dc, okb); SelectObject(dc, okp);
+        DeleteObject(kb); DeleteObject(kp);
+    }
+}
+
+static void AvPaint(HWND hwnd)
+{
+    PAINTSTRUCT ps; HDC dc0 = BeginPaint(hwnd, &ps);
+    RECT rc; GetClientRect(hwnd, &rc);
+    int W = rc.right, H = rc.bottom;
+    if (W < 8 || H < 8) { EndPaint(hwnd, &ps); return; }
+
+    // Full double buffer — the ambient stretch repaints every timer tick
+    HDC dc = CreateCompatibleDC(dc0);
+    HBITMAP bb = CreateCompatibleBitmap(dc0, W, H);
+    HBITMAP obb = (HBITMAP)SelectObject(dc, bb);
+
+    // ── Ambient background ──────────────────────────────────
+    if (s_avAmbient) {
+        SetStretchBltMode(dc, HALFTONE); SetBrushOrgEx(dc, 0, 0, NULL);
+        // Slow drift + breathing zoom over the blur field while playing —
+        // amplitude/speed selectable in the gear menu (Background submenu)
+        static const double AMP[4]  = { 0, 4, 7, 12 };
+        static const double SPD[4]  = { 0, 0.6, 1.0, 1.8 };
+        static const double ZAMP[4] = { 0, 0, 3, 6 };
+        int mode = max(0, min(3, g_avAnim));
+        int inset = 10, ox = inset, oy = inset, zoom = 0;
+        bool drifting = mode > 0 && currentStream &&
+            BASS_ChannelIsActive(currentStream) == BASS_ACTIVE_PLAYING;
+        if (drifting) {
+            double t = GetTickCount64() * 0.001 * SPD[mode];
+            ox = inset + (int)(sin(t * 0.35) * AMP[mode]);
+            oy = inset + (int)(cos(t * 0.27) * AMP[mode]);
+            zoom = (int)(sin(t * 0.19) * ZAMP[mode]);
+        }
+        int srcSz = AV_AMBIENT_PX - inset * 2 - zoom * 2;
+        if (srcSz < 8) srcSz = 8;
+        if (ox < 0) ox = 0; if (oy < 0) oy = 0;
+        if (ox + srcSz > AV_AMBIENT_PX) ox = AV_AMBIENT_PX - srcSz;
+        if (oy + srcSz > AV_AMBIENT_PX) oy = AV_AMBIENT_PX - srcSz;
+        HDC m = CreateCompatibleDC(dc);
+        HBITMAP o = (HBITMAP)SelectObject(m, s_avAmbient);
+        // Re-stretch only when the window size or the (whole-pixel) source
+        // rect changed since the kept copy was rendered
+        bool stale = !s_avBgBmp || s_avBgW != W || s_avBgH != H ||
+            s_avBgOx != ox || s_avBgOy != oy || s_avBgSrc != srcSz;
+        if (!s_avBgBmp || s_avBgW != W || s_avBgH != H) {
+            if (s_avBgBmp) DeleteObject(s_avBgBmp);
+            s_avBgBmp = CreateCompatibleBitmap(dc0, W, H);
+            s_avBgW = W; s_avBgH = H;
+        }
+        if (s_avBgBmp) {
+            HDC bdc = CreateCompatibleDC(dc);
+            HBITMAP ob = (HBITMAP)SelectObject(bdc, s_avBgBmp);
+            if (stale) {
+                SetStretchBltMode(bdc, HALFTONE); SetBrushOrgEx(bdc, 0, 0, NULL);
+                BOOL ok = StretchBlt(bdc, 0, 0, W, H, m, ox, oy, srcSz, srcSz, SRCCOPY);
+                s_avBgOx = ox; s_avBgOy = oy; s_avBgSrc = ok ? srcSz : 0;   // 0 = retry next frame
+            }
+            BitBlt(dc, 0, 0, W, H, bdc, 0, 0, SRCCOPY);
+            SelectObject(bdc, ob); DeleteDC(bdc);
+        } else {
+            // no surface for the kept copy: stretch straight into the frame
+            StretchBlt(dc, 0, 0, W, H, m, ox, oy, srcSz, srcSz, SRCCOPY);
+        }
+        SelectObject(m, o); DeleteDC(m);
+    } else {
+        HBRUSH br = CreateSolidBrush(RGB(16, 16, 19));
+        FillRect(dc, &rc, br); DeleteObject(br);
+    }
+
+    AvLayout L; AvComputeLayout(rc, L);
+    int coverW = L.cover.right - L.cover.left;
+
+    // ── Cover (or placeholder note) ─────────────────────────
+    if (s_avCover) {
+        SetStretchBltMode(dc, HALFTONE); SetBrushOrgEx(dc, 0, 0, NULL);
+        HDC m = CreateCompatibleDC(dc);
+        HBITMAP o = (HBITMAP)SelectObject(m, s_avCover);
+        // Scaled once per cover size and kept, like the ambient above
+        if (!s_avCovBmp || s_avCovW != coverW) {
+            if (s_avCovBmp) DeleteObject(s_avCovBmp);
+            s_avCovBmp = CreateCompatibleBitmap(dc0, coverW, coverW);
+            s_avCovW = 0;
+        }
+        if (s_avCovBmp) {
+            HDC cvdc = CreateCompatibleDC(dc);
+            HBITMAP ocv = (HBITMAP)SelectObject(cvdc, s_avCovBmp);
+            if (s_avCovW != coverW) {
+                SetStretchBltMode(cvdc, HALFTONE); SetBrushOrgEx(cvdc, 0, 0, NULL);
+                if (StretchBlt(cvdc, 0, 0, coverW, coverW, m, 0, 0, 512, 512, SRCCOPY))
+                    s_avCovW = coverW;
+            }
+            BitBlt(dc, L.cover.left, L.cover.top, coverW, coverW, cvdc, 0, 0, SRCCOPY);
+            SelectObject(cvdc, ocv); DeleteDC(cvdc);
+        } else {
+            StretchBlt(dc, L.cover.left, L.cover.top, coverW, coverW, m, 0, 0, 512, 512, SRCCOPY);
+        }
+        SelectObject(m, o); DeleteDC(m);
+        HPEN pen = CreatePen(PS_SOLID, 1, RGB(80, 80, 86));
+        HPEN op = (HPEN)SelectObject(dc, pen);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, L.cover.left, L.cover.top, L.cover.right, L.cover.bottom);
+        SelectObject(dc, op); DeleteObject(pen);
+    } else {
+        HBRUSH br = CreateSolidBrush(RGB(28, 28, 33));
+        FillRect(dc, &L.cover, br); DeleteObject(br);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(92, 92, 102));
+        HFONT big = CreateFont(-(coverW / 3), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Symbol");
+        HFONT of = (HFONT)SelectObject(dc, big);
+        DrawText(dc, L"♫", 1, &L.cover, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, of); DeleteObject(big);
+    }
+
+    // ── Title / sub line ────────────────────────────────────
+    SetBkMode(dc, TRANSPARENT);
+    wchar_t title[300] = L"", sub[300] = L"";
+    if (g_radioPlaying) {
+        wcsncpy_s(title, g_radioNowPlaying[0] ? g_radioNowPlaying : g_radioStationName, _TRUNCATE);
+        if (g_radioNowPlaying[0]) wcsncpy_s(sub, g_radioStationName, _TRUNCATE);
+    } else if (currentStream && g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size()) {
+        wcsncpy_s(title, g_playlist[g_currentIndex].display, _TRUNCATE);
+        if (!IsUrlPath(g_playlist[g_currentIndex].path)) {
+            wchar_t* dot = wcsrchr(title, L'.'); if (dot) *dot = 0;
+        }
+    } else if (currentStream && g_nowPlaying.valid) {   // playing a track the visible list doesn't contain
+        wcsncpy_s(title, g_nowPlaying.t.display, _TRUNCATE);
+        if (!IsUrlPath(g_nowPlaying.t.path)) {
+            wchar_t* dot = wcsrchr(title, L'.'); if (dot) *dot = 0;
+        }
+    } else {
+        wcscpy_s(title, L"Nothing playing");
+    }
+    RECT tr = { 14, L.titleY, W - 14, L.titleY + 26 };
+    SetTextColor(dc, RGB(236, 236, 240));
+    HFONT ofF = (HFONT)SelectObject(dc, s_avFontTitle);
+    DrawText(dc, title, -1, &tr, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, s_avFontSub);
+    if (sub[0]) {
+        RECT sr = { 14, L.subY, W - 14, L.subY + 18 };
+        SetTextColor(dc, RGB(152, 152, 162));
+        DrawText(dc, sub, -1, &sr, DT_CENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+
+    // ── Controls strip (seek + transport) with smooth fade ──
+    if (s_avCtlAlpha >= 250.0f) {
+        AvDrawControls(dc, rc, L);
+    } else if (s_avCtlAlpha > 3.0f) {
+        // Render controls over a copy of the strip, then blend the strip
+        // back with constant alpha — a true smooth fade in plain GDI
+        if (!s_avCtlBmp || s_avCtlW != W || s_avCtlH != H) {
+            if (s_avCtlBmp) DeleteObject(s_avCtlBmp);
+            s_avCtlBmp = CreateCompatibleBitmap(dc0, W, H);
+            s_avCtlW = W; s_avCtlH = H;
+        }
+        HDC cdc = CreateCompatibleDC(dc);
+        HBITMAP oc = (HBITMAP)SelectObject(cdc, s_avCtlBmp);
+        BitBlt(cdc, 0, H - AV_CTL_H, W, AV_CTL_H, dc, 0, H - AV_CTL_H, SRCCOPY);
+        AvDrawControls(cdc, rc, L);
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, (BYTE)s_avCtlAlpha, 0 };
+        AlphaBlend(dc, 0, H - AV_CTL_H, W, AV_CTL_H,
+                   cdc, 0, H - AV_CTL_H, W, AV_CTL_H, bf);
+        SelectObject(cdc, oc); DeleteDC(cdc);
+    }
+    // ── Volume flash (after mouse wheel) ────────────────────
+    if (GetTickCount64() - s_avVolFlash < 1200) {
+        wchar_t vb[16]; swprintf_s(vb, L"%d%%", (int)(currentVolume * 100 + 0.5f));
+        RECT vr = { W - 70, 8, W - 10, 28 };
+        SetTextColor(dc, RGB(200, 200, 210));
+        DrawText(dc, vb, -1, &vr, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    }
+    SelectObject(dc, ofF);
+
+    // ── Track-change crossfade: the previous frame fades out ──
+    if (s_avPrevFrame) {
+        ULONGLONG el = GetTickCount64() - s_avTransStart;
+        if (el < AV_TRANS_MS) {
+            BLENDFUNCTION bf = { AC_SRC_OVER, 0,
+                (BYTE)(255 - (el * 255 / AV_TRANS_MS)), 0 };
+            HDC m = CreateCompatibleDC(dc);
+            HBITMAP o = (HBITMAP)SelectObject(m, s_avPrevFrame);
+            AlphaBlend(dc, 0, 0, W, H, m, 0, 0, s_avPrevW, s_avPrevH, bf);
+            SelectObject(m, o); DeleteDC(m);
+        } else {
+            DeleteObject(s_avPrevFrame); s_avPrevFrame = NULL;
+        }
+    }
+
+    BitBlt(dc0, 0, 0, W, H, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, obb); DeleteObject(bb); DeleteDC(dc);
+    EndPaint(hwnd, &ps);
+}
+
+// Gear popup: the audio toggles from the main toolbar, compact-style
+static void AvShowGearMenu(HWND hwnd, POINT ptClient)
+{
+    HMENU hm = CreatePopupMenu();
+    AppendMenu(hm, MF_STRING | (g_shuffle ? MF_CHECKED : 0), 1, L"Shuffle");
+    HMENU hRep = CreatePopupMenu();
+    AppendMenu(hRep, MF_STRING | (g_repeatMode == 0 ? MF_CHECKED : 0), 10, L"Off");
+    AppendMenu(hRep, MF_STRING | (g_repeatMode == 1 ? MF_CHECKED : 0), 11, L"Repeat Track");
+    AppendMenu(hRep, MF_STRING | (g_repeatMode == 2 ? MF_CHECKED : 0), 12, L"Repeat Playlist");
+    AppendMenu(hRep, MF_STRING | (g_repeatMode == 3 ? MF_CHECKED : 0), 13, L"Play Once");
+    AppendMenu(hm, MF_POPUP, (UINT_PTR)hRep, L"Repeat");
+    AppendMenu(hm, MF_SEPARATOR, 0, NULL);
+    // Loud with the full mode picker (and stream intensity while streaming),
+    // mirroring the main window's Loud button + its right-click options
+    HMENU hLoud = CreatePopupMenu();
+    AppendMenu(hLoud, MF_STRING | (g_normalize ? MF_CHECKED : 0), 2, L"Loud Enabled");
+    AppendMenu(hLoud, MF_SEPARATOR, 0, NULL);
+    static const wchar_t* loudModes[4] = { L"Soft", L"Normal", L"Modern", L"Loud" };
+    for (int i = 0; i < 4; i++)
+        AppendMenu(hLoud, MF_STRING | (g_loudMode == i ? MF_CHECKED : 0), 40 + i, loudModes[i]);
+    if (currentStream && !g_decStream) {   // radio / direct stream link
+        AppendMenu(hLoud, MF_SEPARATOR, 0, NULL);
+        for (int i = 1; i <= 5; i++) {
+            wchar_t lbl[40];
+            swprintf_s(lbl, L"Stream Intensity %d", i);
+            AppendMenu(hLoud, MF_STRING | (g_loudStreamStep == i ? MF_CHECKED : 0), 49 + i, lbl);
+        }
+    }
+    AppendMenu(hm, MF_POPUP, (UINT_PTR)hLoud, L"Loud");
+    AppendMenu(hm, MF_STRING, 3, L"Bass Boost");
+    AppendMenu(hm, MF_STRING, 4, L"Mono");
+    // "DSP Effects" only exists when at least one effect is configured in
+    // Options -> Audio — exactly like the DSP button in the main window
+    bool fxConfigured = (g_dspReverb || g_dspSaturate || g_dspVinyl || g_dspHifi);
+    if (fxConfigured)
+        AppendMenu(hm, MF_STRING, 5, L"DSP Effects");
+    // Set every check state explicitly (more reliable than creation flags)
+    CheckMenuItem(hm, 1, MF_BYCOMMAND | (g_shuffle   ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hm, 2, MF_BYCOMMAND | (g_normalize ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hm, 3, MF_BYCOMMAND | (g_bassBoost ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(hm, 4, MF_BYCOMMAND | (g_mono      ? MF_CHECKED : MF_UNCHECKED));
+    if (fxConfigured)
+        CheckMenuItem(hm, 5, MF_BYCOMMAND | (!g_dspBypass ? MF_CHECKED : MF_UNCHECKED));
+    AppendMenu(hm, MF_SEPARATOR, 0, NULL);
+    AppendMenu(hm, MF_STRING, 6, L"Settings...");
+    AppendMenu(hm, MF_STRING, 7, L"Back To Full Player\tEsc");
+    POINT sp = ptClient; ClientToScreen(hwnd, &sp);
+    int cmd = TrackPopupMenu(hm, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+        sp.x, sp.y, 0, hwnd, NULL);
+    DestroyMenu(hm);
+    switch (cmd) {
+    case 1:
+        g_shuffle = !g_shuffle;
+        CheckMenuItem(GetMenu(g_hwnd), IDM_PLAY_SHUFFLE,
+            MF_BYCOMMAND | (g_shuffle ? MF_CHECKED : MF_UNCHECKED));
+        if (hShuffleBtn) InvalidateRect(hShuffleBtn, NULL, TRUE);
+        break;
+    case 10: case 11: case 12: case 13:
+        g_repeatMode = cmd - 10;
+        CheckMenuItem(GetMenu(g_hwnd), IDM_PLAY_REPEAT,
+            MF_BYCOMMAND | (g_repeatMode ? MF_CHECKED : MF_UNCHECKED));
+        if (hRepeatBtn) InvalidateRect(hRepeatBtn, NULL, TRUE);
+        PreloadNext();   // repeat mode changes what the next track is
+        break;
+    case 2: g_normalize = !g_normalize; ApplyDSP(); if (hNormalizeBtn) InvalidateRect(hNormalizeBtn, NULL, TRUE); break;
+    case 40: case 41: case 42: case 43:
+        // Same side effects as the main Loud button's mode picker
+        if (g_loudMode != cmd - 40) {
+            g_loudMode = cmd - 40;
+            s_normCachePath[0] = 0;   // re-scan the current track with the new target
+            ApplyDSP();
+            SaveSettings();
+            if (hNormalizeBtn) InvalidateRect(hNormalizeBtn, NULL, TRUE);
+        }
+        break;
+    case 50: case 51: case 52: case 53: case 54:
+        g_loudStreamStep = cmd - 49;   // live — the DSP reads it directly
+        break;
+    case 3: g_bassBoost = !g_bassBoost; ApplyDSP(); if (hBassBoostBtn) InvalidateRect(hBassBoostBtn, NULL, TRUE); OptAudioSyncBassControls(); break;
+    case 4: g_mono = !g_mono; ApplyDSP(); if (hMonoBtn) InvalidateRect(hMonoBtn, NULL, TRUE); break;
+    case 5: g_dspBypass = !g_dspBypass; ApplyDSP(); if (hDspBtn) InvalidateRect(hDspBtn, NULL, TRUE); break;
+    case 6: OpenOptionsDialog(); break;
+    case 7: CloseArtView(); return;   // hwnd destroyed — don't touch it below
+    }
+    if (IsWindow(hwnd)) InvalidateRect(hwnd, NULL, FALSE);
+}
+
+// Borderless fullscreen toggle (F11 / corner-brackets icon)
+static void AvToggleFullscreen(HWND hwnd)
+{
+    if (!s_avFull) {
+        s_avSavedStyle = (DWORD)GetWindowLongPtr(hwnd, GWL_STYLE);
+        GetWindowRect(hwnd, &s_avSavedRect);
+        // Set the flag BEFORE SetWindowPos — its WM_SIZE arrives synchronously
+        // and must NOT record the monitor size as the normal window size
+        s_avFull = true;
+        MONITORINFO mi = { sizeof(mi) };
+        GetMonitorInfo(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+        SetWindowLongPtr(hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+        SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top,
+            mi.rcMonitor.right - mi.rcMonitor.left,
+            mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED);
+    } else {
+        SetWindowLongPtr(hwnd, GWL_STYLE, (LONG_PTR)s_avSavedStyle);
+        SetWindowPos(hwnd, NULL, s_avSavedRect.left, s_avSavedRect.top,
+            s_avSavedRect.right - s_avSavedRect.left,
+            s_avSavedRect.bottom - s_avSavedRect.top,
+            SWP_NOZORDER | SWP_FRAMECHANGED);
+        s_avFull = false;
+        // Re-record the restored (normal) geometry explicitly — unless
+        // fullscreen was entered from a maximized window: the saved rect is
+        // then the maximized one, and g_av* already holds the normal size
+        if (!(s_avSavedStyle & WS_MAXIMIZE)) {
+            g_avX = s_avSavedRect.left; g_avY = s_avSavedRect.top;
+            g_avW = s_avSavedRect.right - s_avSavedRect.left;
+            g_avH = s_avSavedRect.bottom - s_avSavedRect.top;
+        }
+    }
+    s_avLastMouse = GetTickCount64();
+    s_avCtlAlpha = 255.0f;
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
+static LRESULT CALLBACK ArtViewWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_CREATE: {
+        if (g_darkMode || true) {   // this view is always dark by design
+            BOOL dk = TRUE;
+            DwmSetWindowAttribute(hwnd, 20, &dk, sizeof(dk));
+            DwmSetWindowAttribute(hwnd, 19, &dk, sizeof(dk));
+        }
+        s_avFontTitle = CreateFont(-17, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        s_avFontSub = CreateFont(-13, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+        s_avFontGlyph = CreateFont(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
+        s_avFull = false;
+        s_avCtlAlpha = 255.0f;
+        s_avLastMouse = GetTickCount64();
+        s_avTimerMs = 200;
+        SetTimer(hwnd, 1, s_avTimerMs, NULL);   // repaint + track-change poll
+        break;
+    }
+    case WM_TIMER: {
+        // Detect track changes without hooking the playback engine
+        const wchar_t* cur = L"";
+        if (g_radioPlaying) cur = g_radioReconnUrl;
+        else if (currentStream && g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size())
+            cur = g_playlist[g_currentIndex].path;
+        else if (currentStream && g_nowPlaying.valid)
+            cur = g_nowPlaying.t.path;
+        bool avChanged = _wcsicmp(cur, s_avPath) != 0;
+        if (avChanged) {
+            // Snapshot the current frame for the crossfade BEFORE swapping art
+            AvSnapshotFrame(hwnd);
+            AvLoadArt(cur);
+        }
+        AvPollUrlArt(hwnd, avChanged);
+        // Fullscreen auto-hide: fade the controls out after 2.5s idle
+        {
+            float target = 255.0f;
+            if (s_avFull && GetTickCount64() - s_avLastMouse > 2500 &&
+                !s_avSeekDrag && !s_avVolDrag)
+                target = 0.0f;
+            if (fabsf(target - s_avCtlAlpha) > 1.0f)
+                s_avCtlAlpha += (target - s_avCtlAlpha) * 0.28f;
+            else
+                s_avCtlAlpha = target;
+        }
+        // Adaptive cadence: smooth (25 fps) while the ambient drifts, a
+        // crossfade runs or the controls fade; lazy when paused/stopped
+        // (and without artwork — radio, artless tracks — nothing drifts)
+        bool fading = s_avCtlAlpha > 1.0f && s_avCtlAlpha < 254.0f;
+        bool active = (s_avPrevFrame != NULL) || fading ||
+            (g_avAnim > 0 && s_avAmbient && currentStream &&
+             BASS_ChannelIsActive(currentStream) == BASS_ACTIVE_PLAYING);
+        int want = active ? 40 : 250;
+        if (want != s_avTimerMs) { s_avTimerMs = want; SetTimer(hwnd, 1, want, NULL); }
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_PAINT: AvPaint(hwnd); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_GETMINMAXINFO: {
+        MINMAXINFO* mmi = (MINMAXINFO*)lParam;
+        mmi->ptMinTrackSize = { 360, 380 };   // wide enough for gear + volume + transport
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT rc; GetClientRect(hwnd, &rc);
+        AvLayout L; AvComputeLayout(rc, L);
+        // Hidden controls: the first click in the strip only reveals them
+        if (s_avFull && s_avCtlAlpha < 100.0f && pt.y > rc.bottom - AV_CTL_H) {
+            s_avLastMouse = GetTickCount64();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        if (PtInRect(&L.btnFull, pt)) { AvToggleFullscreen(hwnd); return 0; }
+        if (PtInRect(&L.btnPrev, pt)) { PlayPrev(); return 0; }
+        if (PtInRect(&L.btnPlay, pt)) { TogglePlayPause(); InvalidateRect(hwnd, NULL, FALSE); return 0; }
+        if (PtInRect(&L.btnNext, pt)) { PlayNext(); return 0; }
+        if (PtInRect(&L.btnExpand, pt)) { CloseArtView(); return 0; }
+        if (PtInRect(&L.btnGear, pt)) {
+            POINT mp = { L.btnGear.left, L.btnGear.top };
+            AvShowGearMenu(hwnd, mp);
+            return 0;
+        }
+        RECT volHit = L.vol; InflateRect(&volHit, 5, 9);
+        if (PtInRect(&volHit, pt) && L.vol.right - L.vol.left >= 40) {
+            SetCapture(hwnd);
+            s_avVolDrag = true;
+            float f = (float)(pt.x - L.vol.left) / max(1, L.vol.right - L.vol.left);
+            currentVolume = max(0.0f, min(1.0f, f));
+            UpdateVolume();
+            s_avVolFlash = GetTickCount64();
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        RECT seekHit = L.seek; InflateRect(&seekHit, 0, 8);
+        if (currentStream && !g_radioPlaying && PtInRect(&seekHit, pt)) {
+            SetCapture(hwnd);
+            s_avSeekDrag = true;
+            s_avDragFrac = (double)(pt.x - L.seek.left) / max(1, L.seek.right - L.seek.left);
+            if (s_avDragFrac < 0) s_avDragFrac = 0; if (s_avDragFrac > 1) s_avDragFrac = 1;
+            InvalidateRect(hwnd, NULL, FALSE);
+            return 0;
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        s_avLastMouse = GetTickCount64();
+        if (s_avCtlAlpha < 250.0f) InvalidateRect(hwnd, NULL, FALSE);
+        if (s_avVolDrag && (wParam & MK_LBUTTON)) {
+            RECT rc; GetClientRect(hwnd, &rc);
+            AvLayout L; AvComputeLayout(rc, L);
+            float f = (float)(GET_X_LPARAM(lParam) - L.vol.left) / max(1, L.vol.right - L.vol.left);
+            currentVolume = max(0.0f, min(1.0f, f));
+            UpdateVolume();
+            s_avVolFlash = GetTickCount64();
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        else if (s_avSeekDrag && (wParam & MK_LBUTTON)) {
+            RECT rc; GetClientRect(hwnd, &rc);
+            AvLayout L; AvComputeLayout(rc, L);
+            s_avDragFrac = (double)(GET_X_LPARAM(lParam) - L.seek.left) / max(1, L.seek.right - L.seek.left);
+            if (s_avDragFrac < 0) s_avDragFrac = 0; if (s_avDragFrac > 1) s_avDragFrac = 1;
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (s_avVolDrag) {
+            ReleaseCapture();
+            s_avVolDrag = false;
+            return 0;
+        }
+        if (s_avSeekDrag) {
+            ReleaseCapture();
+            s_avSeekDrag = false;
+            if (currentStream && !g_radioPlaying)
+                SeekToSeconds(s_avDragFrac * GetTrackLength());
+            InvalidateRect(hwnd, NULL, FALSE);
+        }
+        return 0;
+    case WM_CAPTURECHANGED: s_avSeekDrag = false; s_avVolDrag = false; return 0;
+    case WM_LBUTTONDBLCLK: {
+        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+        RECT rc; GetClientRect(hwnd, &rc);
+        AvLayout L; AvComputeLayout(rc, L);
+        // Double-click cover: leave fullscreen first, else back to full player
+        if (PtInRect(&L.cover, pt)) {
+            if (s_avFull) AvToggleFullscreen(hwnd);
+            else CloseArtView();
+        }
+        // Anywhere else the second click of a fast pair is a normal click
+        // (CS_DBLCLKS would otherwise swallow every other Prev/Next/seek click)
+        else return SendMessage(hwnd, WM_LBUTTONDOWN, wParam, lParam);
+        return 0;
+    }
+    case WM_SETCURSOR:
+        // Fullscreen with hidden controls: hide the cursor too
+        if (s_avFull && s_avCtlAlpha < 10.0f && LOWORD(lParam) == HTCLIENT) {
+            SetCursor(NULL);
+            return TRUE;
+        }
+        break;
+    case WM_MOUSEWHEEL: {
+        // Precision touchpads / hi-res wheels send many messages with small
+        // deltas: accumulate and step 5% per full WHEEL_DELTA notch only
+        static int s_wheelAcc = 0;
+        int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        if ((delta > 0) != (s_wheelAcc > 0)) s_wheelAcc = 0;   // direction change: drop the remainder
+        s_wheelAcc += delta;
+        int steps = s_wheelAcc / WHEEL_DELTA;
+        if (!steps) return 0;
+        s_wheelAcc -= steps * WHEEL_DELTA;
+        currentVolume += steps * 0.05f;
+        if (currentVolume < 0) currentVolume = 0;
+        if (currentVolume > 1) currentVolume = 1;
+        UpdateVolume();
+        s_avVolFlash = GetTickCount64();
+        InvalidateRect(hwnd, NULL, FALSE);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wParam == VK_ESCAPE) {
+            if (s_avFull) AvToggleFullscreen(hwnd);   // Esc leaves fullscreen first
+            else CloseArtView();
+            return 0;
+        }
+        if (wParam == VK_F11) { AvToggleFullscreen(hwnd); return 0; }
+        break;
+    case WM_MOVE:
+    case WM_SIZE:
+        if (!IsIconic(hwnd) && !IsZoomed(hwnd) && !s_avFull) {
+            RECT wr; GetWindowRect(hwnd, &wr);
+            g_avX = wr.left; g_avY = wr.top;
+            g_avW = wr.right - wr.left; g_avH = wr.bottom - wr.top;
+        }
+        InvalidateRect(hwnd, NULL, FALSE);
+        break;
+    case WM_CLOSE:
+        // X on the compact window quits BillyPro entirely (like MusicBee's
+        // compact mode). The window is left alive until app teardown so
+        // SaveSettings records ArtViewActive=1 -> next launch starts here.
+        PostMessage(g_hwnd, WM_CLOSE, 0, 0);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, 1);
+        AvFreeArt();
+        if (s_avFontTitle) { DeleteObject(s_avFontTitle); s_avFontTitle = NULL; }
+        if (s_avFontSub)   { DeleteObject(s_avFontSub);   s_avFontSub = NULL; }
+        if (s_avFontGlyph) { DeleteObject(s_avFontGlyph); s_avFontGlyph = NULL; }
+        if (s_avPrevFrame) { DeleteObject(s_avPrevFrame); s_avPrevFrame = NULL; }
+        if (s_avCtlBmp)    { DeleteObject(s_avCtlBmp);    s_avCtlBmp = NULL; s_avCtlW = s_avCtlH = 0; }
+        s_avFull = false;
+        s_avCtlAlpha = 255.0f;
+        g_hwndArtView = NULL;
+        break;
+    }
+    return DefWindowProc(hwnd, msg, wParam, lParam);
+}
+
+static void OpenArtView()
+{
+    if (g_hwndArtView && IsWindow(g_hwndArtView)) { SetForegroundWindow(g_hwndArtView); return; }
+    HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(g_hwnd, GWLP_HINSTANCE);
+    static const wchar_t AV_CLASS[] = L"BillyArtView";
+    static bool avReg = false;
+    if (!avReg) {
+        WNDCLASS wc = {};
+        wc.lpfnWndProc = ArtViewWndProc; wc.hInstance = hInst;
+        wc.lpszClassName = AV_CLASS; wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+        wc.style = CS_DBLCLKS;
+        wc.hIcon = LoadIcon(hInst, MAKEINTRESOURCE(IDI_BILLYPRO));
+        wc.hbrBackground = NULL;
+        RegisterClass(&wc); avReg = true;
+    }
+    int w = max(360, g_avW), h = max(380, g_avH);
+    int x = (g_avX == -32768) ? CW_USEDEFAULT : g_avX;
+    int y = (g_avX == -32768) ? 0 : g_avY;
+    // A saved position on a monitor that is no longer connected would open
+    // the view off-screen (with the main window hidden): let Windows place it
+    if (x != CW_USEDEFAULT) {
+        RECT wr = { x, y, x + w, y + h };
+        if (!MonitorFromRect(&wr, MONITOR_DEFAULTTONULL)) { x = CW_USEDEFAULT; y = 0; }
+    }
+    g_hwndArtView = CreateWindowEx(WS_EX_APPWINDOW, AV_CLASS, L"BillyPro",
+        WS_OVERLAPPEDWINDOW, x, y, w, h,
+        NULL, NULL, hInst, NULL);
+    if (!g_hwndArtView) return;
+    ShowWindow(g_hwndArtView, SW_SHOW);
+    ShowWindow(g_hwnd, SW_HIDE);
+    HMENU hm = GetMenu(g_hwnd);
+    if (hm) CheckMenuItem(hm, IDM_VIEW_ARTVIEW, MF_BYCOMMAND | MF_CHECKED);
+}
+
+static void CloseArtView()
+{
+    // Leaving straight from fullscreen: the saved normal geometry is the one
+    // to remember, never the monitor-sized rect (nor the maximized rect, when
+    // fullscreen was entered from a maximized window)
+    if (s_avFull && !(s_avSavedStyle & WS_MAXIMIZE)) {
+        g_avX = s_avSavedRect.left; g_avY = s_avSavedRect.top;
+        g_avW = s_avSavedRect.right - s_avSavedRect.left;
+        g_avH = s_avSavedRect.bottom - s_avSavedRect.top;
+    }
+    if (g_hwndArtView && IsWindow(g_hwndArtView)) DestroyWindow(g_hwndArtView);
+    g_hwndArtView = NULL;
+    ShowWindow(g_hwnd, SW_SHOW);
+    if (IsIconic(g_hwnd)) ShowWindow(g_hwnd, SW_RESTORE);
+    SetForegroundWindow(g_hwnd);
+    HMENU hm = GetMenu(g_hwnd);
+    if (hm) CheckMenuItem(hm, IDM_VIEW_ARTVIEW, MF_BYCOMMAND | MF_UNCHECKED);
+}
+
+// ============================================================
 //  Options dialog  (replaces the old ugly DLGTEMPLATE version)
 //  Contains: Bass Boost settings, Multi-instance, Drop mode,
 //  File Associations button, Dark Mode toggle
@@ -12211,8 +15841,6 @@ static void SmtcCleanup()
 // ─────────────────────────────────────────────────────────────────────────────
 #define ID_OPT_NAVLIST      612
 #define ID_OPT_BB_ENABLE    601
-#define ID_OPT_BB_LOW       602
-#define ID_OPT_BB_HIGH      603
 #define ID_OPT_BB_GAIN      604
 #define ID_OPT_MULTIINST    605
 #define ID_OPT_DROP_APPEND  606
@@ -12280,6 +15908,12 @@ static void SmtcCleanup()
 #define ID_OPT_SETS_STATUS    677
 #define ID_OPT_SETS_DLDIR     678
 #define ID_OPT_SETS_DLBROWSE  679
+#define ID_OPT_MIN_TRAY       680
+#define ID_OPT_ARTVIEW        681
+#define ID_OPT_BB_CLASSIC     682
+#define ID_OPT_BB_MAXX        683
+#define ID_OPT_BB_SUB         684
+#define ID_OPT_BB_BOTH        689   // MaxxBoost radio (685-688 left free)
 
 static HWND s_optPanels[8] = {};
 static int  s_optPage = 0;
@@ -12331,6 +15965,9 @@ static void OptSwitchPage(int page)
 
 // ── Hotkeys page helpers ──────────────────────────────────────
 static bool    s_hkCapturing = false;
+static bool    s_hkEatChar = false;   // swallow the WM_CHAR that follows a just-captured key (else the listbox type-ahead moves the selection)
+static BYTE    s_hkSnapVk[HK_COUNT], s_hkSnapMods[HK_COUNT];   // bindings when the dialog opened (restored on Cancel)
+static bool    s_optCommitted = false;
 static WNDPROC g_OldHkListProc = NULL;
 
 // Format a binding like "Ctrl+Shift+N" (or "(none)") for display
@@ -12374,6 +16011,11 @@ static void HkRefreshList(HWND hList)
 // Subclass: while capturing, the next key pressed becomes the binding
 static LRESULT CALLBACK HkListSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+    if (s_hkEatChar) {
+        if (msg == WM_CHAR || msg == WM_SYSCHAR) { s_hkEatChar = false; return 0; }
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYUP || msg == WM_KILLFOCUS)
+            s_hkEatChar = false;   // the captured key produced no character
+    }
     if (s_hkCapturing) {
         if (msg == WM_GETDLGCODE) return DLGC_WANTALLKEYS;
         if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
@@ -12385,12 +16027,21 @@ static LRESULT CALLBACK HkListSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 SetDlgItemText(panel, ID_OPT_HK_STATUS, L"Capture cancelled.");
                 return 0;
             }
+            BYTE mods = 0;
+            if (GetKeyState(VK_SHIFT) & 0x8000)   mods |= 1;
+            if (GetKeyState(VK_CONTROL) & 0x8000) mods |= 2;
+            if (GetKeyState(VK_MENU) & 0x8000)    mods |= 4;
+            // Combinations that never reach HandleGlobalKey: Alt+key and F10 arrive as WM_SYSKEYDOWN,
+            // and Left/Right and Ctrl+Up/Down/O/F/N/A are handled before the custom table.
+            bool reserved = (msg == WM_SYSKEYDOWN)
+                || wParam == VK_LEFT || wParam == VK_RIGHT
+                || ((mods & 2) && (wParam == VK_UP || wParam == VK_DOWN || wParam == 'O' || wParam == 'F' || wParam == 'N' || wParam == 'A'));
+            if (reserved) {
+                SetDlgItemText(panel, ID_OPT_HK_STATUS, L"Not supported - press another key (Esc to cancel).");
+                return 0;
+            }
             int sel = (int)SendMessage(hwnd, LB_GETCURSEL, 0, 0);
             if (sel >= 0 && sel < HK_COUNT) {
-                BYTE mods = 0;
-                if (GetKeyState(VK_SHIFT) & 0x8000)   mods |= 1;
-                if (GetKeyState(VK_CONTROL) & 0x8000) mods |= 2;
-                if (GetKeyState(VK_MENU) & 0x8000)    mods |= 4;
                 // Unbind any other action using the same combo (no duplicates)
                 for (int i = 0; i < HK_COUNT; i++)
                     if (i != sel && g_hotkeys[i].vk == (BYTE)wParam && g_hotkeys[i].mods == mods)
@@ -12398,6 +16049,7 @@ static LRESULT CALLBACK HkListSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 g_hotkeys[sel].vk = (BYTE)wParam;
                 g_hotkeys[sel].mods = mods;
                 s_hkCapturing = false;
+                s_hkEatChar = true;
                 HkRefreshList(hwnd);
                 SetDlgItemText(panel, ID_OPT_HK_STATUS, L"Assigned. Click Save to keep changes.");
             } else {
@@ -12422,6 +16074,160 @@ static LRESULT CALLBACK HkListSubProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return CallWindowProc(g_OldHkListProc, hwnd, msg, wParam, lParam);
 }
 
+// ── Live Audio / Timestretch settings ─────────────────────────
+// The Audio and Timestretch pages apply as the user edits them; Cancel restores the snapshot.
+struct OptAudioVals {
+    bool  bassBoost, reverb, saturate, vinyl, hifi, limiter;
+    int   bbMode;             // 0=classic, 1=MaxxBass, 2=MaxxBoost (both)
+    float bbGain, mxbSub, revMix, revRoom, revWidth, satDrive, satLevel, vinFreq, vinCrackle, hfiBass, hfiWarmth;
+};
+static OptAudioVals s_optAudioSnap = {};
+static bool  s_optPitchSnapOn = false;
+static float s_optPitchSnapSt = 0.0f;
+static bool  s_optLive = false;   // pages fully built: control notifications apply live
+
+static OptAudioVals OptAudioCurrent()
+{
+    return { g_bassBoost, g_dspReverb, g_dspSaturate, g_dspVinyl, g_dspHifi, g_globalLimiter,
+             g_bbMode, g_bbGainDB, g_mxbAmount,
+             g_revMix, g_revRoom, g_revWidth, g_satDrive, g_satLevel,
+             g_vinLpFreq, g_vinCrackle, g_hfiBassDb, g_hfiWarmth };
+}
+
+// Number in an edit box, clamped to [lo, hi]. False (out untouched) while the text is
+// empty or not a complete number, e.g. "-" mid-typing.
+static bool OptReadNum(HWND panel, int id, float lo, float hi, float& out)
+{
+    wchar_t t[32] = {};
+    GetDlgItemText(panel, id, t, 32);
+    wchar_t* end = t;
+    double v = wcstod(t, &end);
+    if (end == t) return false;
+    while (iswspace(*end)) end++;
+    if (*end || !(v >= -1e9 && v <= 1e9)) return false;   // trailing junk, inf, nan
+    out = (float)max((double)lo, min((double)hi, v));
+    return true;
+}
+
+static void OptAudioApply(const OptAudioVals& v)
+{
+    bool chain = v.bassBoost != g_bassBoost || v.reverb != g_dspReverb || v.saturate != g_dspSaturate
+              || v.vinyl != g_dspVinyl || v.hifi != g_dspHifi || v.limiter != g_globalLimiter
+              || v.bbMode != g_bbMode;   // different BassBoost mode = different DSP callback
+    bool crackle = v.vinCrackle != g_vinCrackle;
+    DWORD sr = 44100;
+    { BASS_CHANNELINFO ci = {}; if (currentStream && BASS_ChannelGetInfo(currentStream, &ci) && ci.freq) sr = ci.freq; }
+    // The DSP callbacks read these once per buffer; the lock only makes a multi-value
+    // change (Cancel) land in a single buffer.
+    if (currentStream) BASS_ChannelLock(currentStream, TRUE);
+    if (v.bbMode != g_bbMode) {   // fresh MaxxBass state when switching modes
+        MxReset(g_mxb[0]);
+        MxReset(g_mxb[1]);
+    }
+    g_bbMode = v.bbMode;
+    g_bbGainDB = v.bbGain;
+    g_mxbAmount = v.mxbSub;
+    g_revMix = v.revMix; g_revRoom = v.revRoom; g_revWidth = v.revWidth;
+    g_satDrive = v.satDrive; g_satLevel = v.satLevel;
+    g_vinLpFreq = v.vinFreq; g_vinCrackle = v.vinCrackle;
+    g_hfiBassDb = v.hfiBass; g_hfiWarmth = v.hfiWarmth;
+    if (crackle && g_vinCrackle > 0.0f) {
+        // DSP_Vinyl schedules the next pop from the crackle amount at that time; a pop
+        // scheduled at a tiny amount (typing "1" on the way to "15") can be minutes away.
+        DWORD baseInt = (DWORD)(sr * 1.8f / max(0.01f, g_vinCrackle / 100.0f));
+        if (g_vinCrackTimer > baseInt / 3 + baseInt * 2)
+            g_vinCrackTimer = baseInt / 3 + (DWORD)(rand() % (baseInt * 2 + 1));
+    }
+    if (currentStream) BASS_ChannelLock(currentStream, FALSE);
+    if (chain) {
+        g_bassBoost = v.bassBoost; g_dspReverb = v.reverb; g_dspSaturate = v.saturate;
+        g_dspVinyl = v.vinyl; g_dspHifi = v.hifi; g_globalLimiter = v.limiter;
+        ApplyDSP();   // same path as the main-window effect buttons
+        if (!currentStream && g_hwnd) LayoutControls(g_hwnd);   // ApplyDSP lays out only with a stream
+        if (hBassBoostBtn) InvalidateRect(hBassBoostBtn, NULL, TRUE);
+        if (hDspBtn)       InvalidateRect(hDspBtn,       NULL, TRUE);
+    }
+}
+
+// Reads the Audio page and applies it. A box with unusable text keeps its current value.
+static void OptAudioFromControls()
+{
+    HWND p = s_optPanels[2];
+    if (!p) return;
+    OptAudioVals v = OptAudioCurrent();
+    auto on = [p](int id) { return SendMessage(GetDlgItem(p, id), BM_GETCHECK, 0, 0) == BST_CHECKED; };
+    v.bassBoost = on(ID_OPT_BB_ENABLE);
+    if (on(ID_OPT_BB_MAXX)) v.bbMode = 1;   // radio group: one is always checked
+    else if (on(ID_OPT_BB_BOTH)) v.bbMode = 2;
+    else if (on(ID_OPT_BB_CLASSIC)) v.bbMode = 0;
+    // Gain drives the Classic stage, Sub level the MaxxBass stage: grey out the unused one
+    EnableWindow(GetDlgItem(p, ID_OPT_BB_GAIN), v.bbMode != 1);
+    EnableWindow(GetDlgItem(p, ID_OPT_BB_SUB),  v.bbMode != 0);
+    v.reverb    = on(ID_OPT_REVERB);
+    v.saturate  = on(ID_OPT_SATURATE);
+    v.vinyl     = on(ID_OPT_VINYL);
+    v.hifi      = on(ID_OPT_HIFI);
+    v.limiter   = on(ID_OPT_GLOBAL_LIMIT);
+    OptReadNum(p, ID_OPT_BB_GAIN,   0.0f,   24.0f,    v.bbGain);
+    OptReadNum(p, ID_OPT_BB_SUB,    0.0f,  100.0f,    v.mxbSub);
+    OptReadNum(p, ID_OPT_REV_MIX,   0.0f,   100.0f,   v.revMix);
+    OptReadNum(p, ID_OPT_REV_ROOM,  0.0f,   100.0f,   v.revRoom);
+    OptReadNum(p, ID_OPT_REV_WIDTH, 0.0f,   100.0f,   v.revWidth);
+    OptReadNum(p, ID_OPT_SAT_DRIVE, 1.0f,   10.0f,    v.satDrive);
+    OptReadNum(p, ID_OPT_SAT_LEVEL, 0.0f,   100.0f,   v.satLevel);
+    OptReadNum(p, ID_OPT_VIN_FREQ,  500.0f, 20000.0f, v.vinFreq);
+    OptReadNum(p, ID_OPT_VIN_CRACK, 0.0f,   100.0f,   v.vinCrackle);
+    OptReadNum(p, ID_OPT_HFI_BASS,  0.0f,   24.0f,    v.hfiBass);
+    OptReadNum(p, ID_OPT_HFI_WARM,  0.0f,   100.0f,   v.hfiWarmth);
+    OptAudioApply(v);
+}
+
+// Bass Boost changed outside the open Options dialog (button, right-click menu, hotkey):
+// its Audio page controls and the Cancel snapshot follow, so the next edit or Cancel
+// does not undo the change.
+static void OptAudioSyncBassControls()
+{
+    if (!g_hwndOptions) return;
+    s_optAudioSnap.bassBoost = g_bassBoost;
+    s_optAudioSnap.bbMode    = g_bbMode;
+    s_optAudioSnap.mxbSub    = g_mxbAmount;
+    HWND p = s_optPanels[2];
+    if (!p) return;
+    const bool live = s_optLive;
+    s_optLive = false;   // the control updates below must not apply anything
+    auto set = [p](int id, bool c) { SendMessage(GetDlgItem(p, id), BM_SETCHECK, c ? BST_CHECKED : BST_UNCHECKED, 0); };
+    set(ID_OPT_BB_ENABLE,  g_bassBoost);
+    set(ID_OPT_BB_CLASSIC, g_bbMode == 0);
+    set(ID_OPT_BB_MAXX,    g_bbMode == 1);
+    set(ID_OPT_BB_BOTH,    g_bbMode == 2);
+    wchar_t buf[32];
+    swprintf_s(buf, L"%.1f", g_bbGainDB);  SetDlgItemText(p, ID_OPT_BB_GAIN, buf);
+    swprintf_s(buf, L"%.0f", g_mxbAmount); SetDlgItemText(p, ID_OPT_BB_SUB,  buf);
+    EnableWindow(GetDlgItem(p, ID_OPT_BB_GAIN), g_bbMode != 1);   // same rules as OptAudioFromControls
+    EnableWindow(GetDlgItem(p, ID_OPT_BB_SUB),  g_bbMode != 0);
+    s_optLive = live;
+}
+
+static void OptPitchApply(bool on, float semitones)
+{
+    if (on == g_pitchEnabled && semitones == g_pitchSemitones) return;
+    g_pitchEnabled = on;
+    g_pitchSemitones = semitones;
+    ApplyPitch();
+    UpdateTimeDisplays();   // positions/durations are divided by the pitch ratio
+    if (hSeekCanvas) InvalidateRect(hSeekCanvas, NULL, FALSE);
+}
+
+// Reads the Timestretch page and applies it
+static void OptPitchFromControls()
+{
+    HWND p = s_optPanels[5];
+    if (!p) return;
+    float st = g_pitchSemitones;
+    OptReadNum(p, ID_OPT_PITCH_VALUE, -12.0f, 12.0f, st);
+    OptPitchApply(SendMessage(GetDlgItem(p, ID_OPT_PITCH_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED, st);
+}
+
 static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     // Layout constants (client area 490 x 380)
@@ -12440,6 +16246,11 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         if (g_darkMode) { BOOL dk = TRUE; DwmSetWindowAttribute(hwnd, 20, &dk, sizeof(dk)); DwmSetWindowAttribute(hwnd, 19, &dk, sizeof(dk)); }
         HINSTANCE hInst = (HINSTANCE)GetWindowLongPtr(hwnd, GWLP_HINSTANCE);
         s_optPage = 0;
+        s_optCommitted = false; s_hkCapturing = false; s_hkEatChar = false;
+        for (int i = 0; i < HK_COUNT; i++) { s_hkSnapVk[i] = g_hotkeys[i].vk; s_hkSnapMods[i] = g_hotkeys[i].mods; }
+        s_optLive = false;
+        s_optAudioSnap = OptAudioCurrent();
+        s_optPitchSnapOn = g_pitchEnabled; s_optPitchSnapSt = g_pitchSemitones;
         for (auto& p : s_optPanels) p = NULL;
 
         // Register panel class once
@@ -12502,7 +16313,7 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return hB;
         };
         auto mkPanel = [&](bool visible) -> HWND {
-            return CreateWindow(L"BillyOptPanel", L"",
+            return CreateWindowEx(WS_EX_CONTROLPARENT, L"BillyOptPanel", L"",
                 WS_CHILD | (visible ? WS_VISIBLE : 0),
                 PNL_X, PNL_Y, PNL_W, PNL_H, hwnd, NULL, hInst, NULL);
         };
@@ -12542,37 +16353,39 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             chk(p, 95, 42, 80, 20, ID_OPT_FT_M3U,  L"M3U",  false);
             btn(p, 10, 68, w - 20, 26, ID_OPT_FILEASSOC, L"Associate selected types with BillyPro");
 
-            grp(p, 0, 118, w, 124, L"General");
+            grp(p, 0, 118, w, 144, L"General");
             chk(p, 10, 136, w - 20, 20, ID_OPT_MULTIINST,
                 L"Allow multiple instances of BillyPro", g_multiInst);
             chk(p, 10, 156, w - 20, 20, ID_OPT_SCROLL_PLAY,
                 L"Scroll to playing track on track change", g_scrollToPlaying);
             chk(p, 10, 176, w - 20, 20, ID_OPT_SHAZ_LOCAL,
                 L"Allow Song Search (Shazam) on local files", g_shazAllowLocal);
-            lbl(p, 10, 202, 160, 16, L"Arrow key seek (seconds):");
+            chk(p, 10, 196, w - 20, 20, ID_OPT_MIN_TRAY,
+                L"Minimize to system tray (hidden icons) instead of taskbar", g_minToTray);
+            lbl(p, 10, 222, 160, 16, L"Arrow key seek (seconds):");
             {
                 wchar_t sbuf[16]; swprintf_s(sbuf, L"%.0f", g_seekStep);
-                edt(p, 174, 200, 50, 20, ID_OPT_SEEK_STEP, sbuf);
+                edt(p, 174, 220, 50, 20, ID_OPT_SEEK_STEP, sbuf);
             }
 
-            grp(p, 0, 250, w, 112, L"Drag && Drop");
-            { HWND h = rad(p, 10, 268, w - 20, 20, ID_OPT_DROP_APPEND,
+            grp(p, 0, 270, w, 112, L"Drag && Drop");
+            { HWND h = rad(p, 10, 288, w - 20, 20, ID_OPT_DROP_APPEND,
                 L"Add dropped files to current playlist", g_dropAppend);
               SetWindowLongPtr(h, GWL_STYLE, GetWindowLongPtr(h, GWL_STYLE) | WS_GROUP); }
-            rad(p, 10, 288, w - 20, 20, ID_OPT_DROP_REPLACE,
+            rad(p, 10, 308, w - 20, 20, ID_OPT_DROP_REPLACE,
                 L"Replace playlist with dropped files", !g_dropAppend);
-            chk(p, 10, 310, w - 20, 20, ID_OPT_DROP_LOADDIR,
+            chk(p, 10, 330, w - 20, 20, ID_OPT_DROP_LOADDIR,
                 L"Load entire folder when dropping a file", g_dropLoadDir);
-            chk(p, 10, 330, w - 20, 20, ID_OPT_DROP_LOADTREE,
+            chk(p, 10, 350, w - 20, 20, ID_OPT_DROP_LOADTREE,
                 L"Load entire directory tree (include subfolders)", g_dropLoadTree);
 
-            grp(p, 0, 372, w, 92, L"Remember Session");
-            { HWND h = rad(p, 10, 390, w - 20, 20, ID_OPT_SESSION_OFF,
+            grp(p, 0, 390, w, 92, L"Remember Session");
+            { HWND h = rad(p, 10, 408, w - 20, 20, ID_OPT_SESSION_OFF,
                 L"Don't remember (default)", g_rememberSession == 0);
               SetWindowLongPtr(h, GWL_STYLE, GetWindowLongPtr(h, GWL_STYLE) | WS_GROUP); }
-            rad(p, 10, 410, w - 20, 20, ID_OPT_SESSION_TRACK,
+            rad(p, 10, 428, w - 20, 20, ID_OPT_SESSION_TRACK,
                 L"Remember playlist and track", g_rememberSession == 1);
-            rad(p, 10, 430, w - 20, 20, ID_OPT_SESSION_SEEK,
+            rad(p, 10, 448, w - 20, 20, ID_OPT_SESSION_SEEK,
                 L"Remember playlist, track and seek position", g_rememberSession == 2);
         }
 
@@ -12601,6 +16414,11 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             grp(p, 0, 142, w, 52, L"Column View");
             chk(p, 10, 160, w - 20, 20, ID_OPT_COL_RELPATH,
                 L"Show relative file paths (File path column)", g_colPathRelative);
+
+            grp(p, 0, 202, w, 74, L"Experimental");
+            chk(p, 10, 220, w - 20, 20, ID_OPT_ARTVIEW,
+                L"Enable Artwork View (compact cover-only player)", g_artViewEnabled);
+            lbl(p, 10, 244, w - 20, 16, L"Adds \"Artwork View\" to the View menu when enabled.");
         }
 
         // ── Page 2: Audio ─────────────────────────────────────────────────
@@ -12609,54 +16427,57 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             s_optPanels[2] = p;
             int w = PNL_W - 4;
             wchar_t buf[32];
-            grp(p, 0, 0, w, 130, L"Bass Boost");
-            chk(p, 10, 18, w - 20, 22, ID_OPT_BB_ENABLE, L"Enable Bass Boost", g_bassBoost);
-            lbl(p, 20, 46, 120, 16, L"Low Freq (Hz):");
-            swprintf_s(buf, L"%.1f", g_bbFreqLow);
-            edt(p, 155, 44, 90, 20, ID_OPT_BB_LOW, buf);
-            lbl(p, 20, 70, 120, 16, L"High Freq (Hz):");
-            swprintf_s(buf, L"%.1f", g_bbFreqHigh);
-            edt(p, 155, 68, 90, 20, ID_OPT_BB_HIGH, buf);
-            lbl(p, 20, 94, 120, 16, L"Gain (dB):");
+            grp(p, 0, 0, w, 86, L"Bass Boost");
+            chk(p, 10, 16, w - 20, 22, ID_OPT_BB_ENABLE, L"Enable Bass Boost", g_bassBoost);
+            { HWND h = rad(p, 10, 40, 80, 20, ID_OPT_BB_CLASSIC, L"Classic", g_bbMode == 0);
+              SetWindowLongPtr(h, GWL_STYLE, GetWindowLongPtr(h, GWL_STYLE) | WS_GROUP); }
+            rad(p, 96, 40, 96, 20, ID_OPT_BB_MAXX, L"MaxxBass", g_bbMode == 1);
+            rad(p, 198, 40, w - 206, 20, ID_OPT_BB_BOTH, L"MaxxBoost: both", g_bbMode == 2);
+            lbl(p, 20, 64, 60, 16, L"Gain (dB):");
             swprintf_s(buf, L"%.1f", g_bbGainDB);
-            edt(p, 155, 92, 90, 20, ID_OPT_BB_GAIN, buf);
+            { HWND h = edt(p, 82, 62, 46, 20, ID_OPT_BB_GAIN, buf);
+              EnableWindow(h, g_bbMode != 1); }   // Gain = Classic stage (modes 0, 2)
+            lbl(p, 144, 64, 64, 16, L"Sub level %:");
+            swprintf_s(buf, L"%.0f", g_mxbAmount);
+            { HWND h = edt(p, 210, 62, 46, 20, ID_OPT_BB_SUB, buf);
+              EnableWindow(h, g_bbMode != 0); }   // Sub level = MaxxBass stage (modes 1, 2)
 
             // Reverb
-            grp(p, 0, 138, w, 96, L"Reverb");
-            chk(p, 10, 154, w - 20, 20, ID_OPT_REVERB, L"Enable Reverb (Room Ambience)", g_dspReverb);
-            lbl(p, 10, 180, 44, 16, L"Mix %:");
-            swprintf_s(buf, L"%.0f", g_revMix);   edt(p, 56,  178, 46, 20, ID_OPT_REV_MIX,   buf);
-            lbl(p, 108, 180, 52, 16, L"Room %:");
-            swprintf_s(buf, L"%.0f", g_revRoom);  edt(p, 162, 178, 46, 20, ID_OPT_REV_ROOM,  buf);
-            lbl(p, 214, 180, 54, 16, L"Width %:");
-            swprintf_s(buf, L"%.0f", g_revWidth); edt(p, 270, 178, 50, 20, ID_OPT_REV_WIDTH, buf);
-            lbl(p, 20, 202, w - 30, 16, L"Width 0 = mono reverb, 100 = full stereo.");
+            grp(p, 0, 90, w, 96, L"Reverb");
+            chk(p, 10, 106, w - 20, 20, ID_OPT_REVERB, L"Enable Reverb (Room Ambience)", g_dspReverb);
+            lbl(p, 10, 132, 44, 16, L"Mix %:");
+            swprintf_s(buf, L"%.0f", g_revMix);   edt(p, 56,  130, 46, 20, ID_OPT_REV_MIX,   buf);
+            lbl(p, 108, 132, 52, 16, L"Room %:");
+            swprintf_s(buf, L"%.0f", g_revRoom);  edt(p, 162, 130, 46, 20, ID_OPT_REV_ROOM,  buf);
+            lbl(p, 214, 132, 54, 16, L"Width %:");
+            swprintf_s(buf, L"%.0f", g_revWidth); edt(p, 270, 130, 50, 20, ID_OPT_REV_WIDTH, buf);
+            lbl(p, 20, 154, w - 30, 16, L"Width 0 = mono reverb, 100 = full stereo.");
 
             // Saturation
-            grp(p, 0, 242, w, 70, L"Saturation");
-            chk(p, 10, 258, w - 20, 20, ID_OPT_SATURATE, L"Enable Saturation (Tube Warmth)", g_dspSaturate);
-            lbl(p, 20, 284, 44, 16, L"Drive:");
-            swprintf_s(buf, L"%.1f", g_satDrive);  edt(p, 66, 282, 52, 20, ID_OPT_SAT_DRIVE, buf);
-            lbl(p, 130, 284, 54, 16, L"Level %:");
-            swprintf_s(buf, L"%.0f", g_satLevel);  edt(p, 186, 282, 52, 20, ID_OPT_SAT_LEVEL, buf);
+            grp(p, 0, 194, w, 70, L"Saturation");
+            chk(p, 10, 210, w - 20, 20, ID_OPT_SATURATE, L"Enable Saturation (Tube Warmth)", g_dspSaturate);
+            lbl(p, 20, 236, 44, 16, L"Drive:");
+            swprintf_s(buf, L"%.1f", g_satDrive);  edt(p, 66, 234, 52, 20, ID_OPT_SAT_DRIVE, buf);
+            lbl(p, 130, 236, 54, 16, L"Level %:");
+            swprintf_s(buf, L"%.0f", g_satLevel);  edt(p, 186, 234, 52, 20, ID_OPT_SAT_LEVEL, buf);
 
             // Vinyl
-            grp(p, 0, 320, w, 70, L"Vinyl Emulation");
-            chk(p, 10, 336, w - 20, 20, ID_OPT_VINYL, L"Enable Vinyl (HF Roll-off + Crackles)", g_dspVinyl);
-            lbl(p, 20, 362, 44, 16, L"LP Hz:");
-            swprintf_s(buf, L"%.0f", g_vinLpFreq);  edt(p, 66, 360, 60, 20, ID_OPT_VIN_FREQ,  buf);
-            lbl(p, 138, 362, 58, 16, L"Crackle %:");
-            swprintf_s(buf, L"%.0f", g_vinCrackle); edt(p, 198, 360, 52, 20, ID_OPT_VIN_CRACK, buf);
+            grp(p, 0, 272, w, 70, L"Vinyl Emulation");
+            chk(p, 10, 288, w - 20, 20, ID_OPT_VINYL, L"Enable Vinyl (HF Roll-off + Crackles)", g_dspVinyl);
+            lbl(p, 20, 314, 44, 16, L"LP Hz:");
+            swprintf_s(buf, L"%.0f", g_vinLpFreq);  edt(p, 66, 312, 60, 20, ID_OPT_VIN_FREQ,  buf);
+            lbl(p, 138, 314, 58, 16, L"Crackle %:");
+            swprintf_s(buf, L"%.0f", g_vinCrackle); edt(p, 198, 312, 52, 20, ID_OPT_VIN_CRACK, buf);
 
             // HiFi Amplifier
-            grp(p, 0, 398, w, 70, L"HiFi Amplifier");
-            chk(p, 10, 414, w - 20, 20, ID_OPT_HIFI, L"Enable HiFi Amplifier (Bass Shelf + Warmth)", g_dspHifi);
-            lbl(p, 20, 440, 52, 16, L"Bass dB:");
-            swprintf_s(buf, L"%.1f", g_hfiBassDb); edt(p, 74, 438, 52, 20, ID_OPT_HFI_BASS, buf);
-            lbl(p, 138, 440, 60, 16, L"Warmth %:");
-            swprintf_s(buf, L"%.0f", g_hfiWarmth); edt(p, 200, 438, 52, 20, ID_OPT_HFI_WARM, buf);
+            grp(p, 0, 350, w, 70, L"HiFi Amplifier");
+            chk(p, 10, 366, w - 20, 20, ID_OPT_HIFI, L"Enable HiFi Amplifier (Bass Shelf + Warmth)", g_dspHifi);
+            lbl(p, 20, 392, 52, 16, L"Bass dB:");
+            swprintf_s(buf, L"%.1f", g_hfiBassDb); edt(p, 74, 390, 52, 20, ID_OPT_HFI_BASS, buf);
+            lbl(p, 138, 392, 60, 16, L"Warmth %:");
+            swprintf_s(buf, L"%.0f", g_hfiWarmth); edt(p, 200, 390, 52, 20, ID_OPT_HFI_WARM, buf);
 
-            chk(p, 10, 474, w - 20, 20, ID_OPT_GLOBAL_LIMIT,
+            chk(p, 10, 426, w - 20, 20, ID_OPT_GLOBAL_LIMIT,
                 L"Master Limiter (prevent clipping)", g_globalLimiter);
         }
 
@@ -12840,20 +16661,42 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 L"Right-click a file in the Sets.LIVE browser to Download it here.");
         }
 
+        s_optLive = true;
         break;
     }
 
     case WM_COMMAND:
-        // EN_CHANGE on pitch value edit — sync slider position
+        // EN_CHANGE on pitch value edit — sync slider position (TBM_SETPOS sends no WM_HSCROLL)
         if (LOWORD(wParam) == ID_OPT_PITCH_VALUE && HIWORD(wParam) == EN_CHANGE && s_optPanels[5]) {
-            HWND hEdit   = GetDlgItem(s_optPanels[5], ID_OPT_PITCH_VALUE);
             HWND hSlider = GetDlgItem(s_optPanels[5], ID_OPT_PITCH_SLIDER);
-            if (hEdit && hSlider) {
-                wchar_t buf[16] = {}; GetWindowText(hEdit, buf, 16);
-                float v = max(-12.0f, min(12.0f, (float)_wtof(buf)));
+            float v = 0.0f;
+            if (hSlider && OptReadNum(s_optPanels[5], ID_OPT_PITCH_VALUE, -12.0f, 12.0f, v)) {
                 int newPos = (int)roundf(v * 10.0f);
                 if ((int)SendMessage(hSlider, TBM_GETPOS, 0, 0) != newPos)
                     SendMessage(hSlider, TBM_SETPOS, TRUE, newPos);
+            }
+        }
+        // Audio / Timestretch controls apply live
+        if (s_optLive) {
+            WORD code = HIWORD(wParam);
+            switch (LOWORD(wParam)) {
+            case ID_OPT_BB_ENABLE: case ID_OPT_REVERB: case ID_OPT_SATURATE:
+            case ID_OPT_VINYL: case ID_OPT_HIFI: case ID_OPT_GLOBAL_LIMIT:
+            case ID_OPT_BB_CLASSIC: case ID_OPT_BB_MAXX: case ID_OPT_BB_BOTH:
+                if (code == BN_CLICKED) OptAudioFromControls();
+                break;
+            case ID_OPT_BB_GAIN: case ID_OPT_BB_SUB:
+            case ID_OPT_REV_MIX: case ID_OPT_REV_ROOM: case ID_OPT_REV_WIDTH:
+            case ID_OPT_SAT_DRIVE: case ID_OPT_SAT_LEVEL: case ID_OPT_VIN_FREQ: case ID_OPT_VIN_CRACK:
+            case ID_OPT_HFI_BASS: case ID_OPT_HFI_WARM:
+                if (code == EN_CHANGE) OptAudioFromControls();
+                break;
+            case ID_OPT_PITCH_ENABLE:
+                if (code == BN_CLICKED) OptPitchFromControls();
+                break;
+            case ID_OPT_PITCH_VALUE:
+                if (code == EN_CHANGE) OptPitchFromControls();
+                break;
             }
         }
         switch (LOWORD(wParam)) {
@@ -12975,11 +16818,8 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 else
                     g_mediaFolder[0] = L'\0';
                 // If browser was active and now no folders, deactivate it
-                if (g_mediaFolders.empty() && g_mediaActive) {
-                    g_mediaActive = false;
-                    g_browserActive = false;
-                    g_browserItems.clear();
-                }
+                if (g_mediaFolders.empty() && g_mediaActive)
+                    SendMessage(g_hwnd, WM_COMMAND, ID_BTN_MEDIA, 0);   // same path as turning the star off: restores playlist + listbox
                 LayoutControls(g_hwnd);
             }
             break;
@@ -13044,6 +16884,7 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             int savedIdx = g_currentIndex;
             double savedPos = GetPlayPos();
             bool wasPlaying = currentStream && BASS_ChannelIsActive(currentStream) == BASS_ACTIVE_PLAYING;
+            bool hadSession = (currentStream != 0) || g_radioReconnUrl[0] != 0;   // loaded stream, or URL connecting / reconnect countdown (StopAudio clears both)
             // Stop everything cleanly
             StopAudio();
             // Switch device
@@ -13054,7 +16895,7 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 MessageBox(hwnd, L"Failed to switch device. Using default.", L"Device", MB_ICONWARNING);
             }
             // Restart playback at saved position
-            if (savedIdx >= 0 && savedIdx < (int)g_playlist.size()) {
+            if (hadSession && savedIdx >= 0 && savedIdx < (int)g_playlist.size()) {
                 PlayIndex(savedIdx);
                 if (savedPos > 1.0) SeekToSeconds(savedPos);
                 if (!wasPlaying && currentStream) {
@@ -13068,20 +16909,8 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         }
 
         case ID_OPT_SAVE: {
-            wchar_t buf[32];
-            // Audio page
-            GetWindowText(GetDlgItem(s_optPanels[2], ID_OPT_BB_LOW),  buf, 32); float lo = (float)_wtof(buf);
-            GetWindowText(GetDlgItem(s_optPanels[2], ID_OPT_BB_HIGH), buf, 32); float hi = (float)_wtof(buf);
-            GetWindowText(GetDlgItem(s_optPanels[2], ID_OPT_BB_GAIN), buf, 32); float gn = (float)_wtof(buf);
-            g_bbFreqLow  = max(20.0f,  min(500.0f,  lo));
-            g_bbFreqHigh = max(50.0f,  min(2000.0f, hi));
-            g_bbGainDB   = max(0.0f,   min(24.0f,   gn));
-            g_bassBoost   = (SendMessage(GetDlgItem(s_optPanels[2], ID_OPT_BB_ENABLE), BM_GETCHECK,0,0)==BST_CHECKED);
-            g_dspReverb   = (SendMessage(GetDlgItem(s_optPanels[2], ID_OPT_REVERB),   BM_GETCHECK,0,0)==BST_CHECKED);
-            g_dspSaturate = (SendMessage(GetDlgItem(s_optPanels[2], ID_OPT_SATURATE), BM_GETCHECK,0,0)==BST_CHECKED);
-            g_dspVinyl    = (SendMessage(GetDlgItem(s_optPanels[2], ID_OPT_VINYL),    BM_GETCHECK,0,0)==BST_CHECKED);
-            g_dspHifi     = (SendMessage(GetDlgItem(s_optPanels[2], ID_OPT_HIFI),     BM_GETCHECK,0,0)==BST_CHECKED);
-            g_globalLimiter = (SendMessage(GetDlgItem(s_optPanels[2], ID_OPT_GLOBAL_LIMIT), BM_GETCHECK,0,0)==BST_CHECKED);
+            // Audio page (already live; this only confirms the final state of the controls)
+            OptAudioFromControls();
             // Sets.LIVE page
             if (s_optPanels[7]) {
                 g_setsEnabled = (SendMessage(GetDlgItem(s_optPanels[7], ID_OPT_SETS_ENABLE), BM_GETCHECK,0,0)==BST_CHECKED);
@@ -13092,22 +16921,13 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 UpdateSetsLibMenu();
                 DrawMenuBar(g_hwnd);
             }
-            {
-                wchar_t tb[16];
-                GetDlgItemText(s_optPanels[2], ID_OPT_REV_MIX,   tb,16); g_revMix    = max(0.0f,  min(100.0f,  (float)_wtof(tb)));
-                GetDlgItemText(s_optPanels[2], ID_OPT_REV_ROOM,  tb,16); g_revRoom   = max(0.0f,  min(100.0f,  (float)_wtof(tb)));
-                GetDlgItemText(s_optPanels[2], ID_OPT_REV_WIDTH, tb,16); g_revWidth  = max(0.0f,  min(100.0f,  (float)_wtof(tb)));
-                GetDlgItemText(s_optPanels[2], ID_OPT_SAT_DRIVE, tb,16); g_satDrive  = max(1.0f,  min(10.0f,   (float)_wtof(tb)));
-                GetDlgItemText(s_optPanels[2], ID_OPT_SAT_LEVEL, tb,16); g_satLevel  = max(0.0f,  min(100.0f,  (float)_wtof(tb)));
-                GetDlgItemText(s_optPanels[2], ID_OPT_VIN_FREQ,  tb,16); g_vinLpFreq = max(500.0f,min(20000.0f,(float)_wtof(tb)));
-                GetDlgItemText(s_optPanels[2], ID_OPT_VIN_CRACK, tb,16); g_vinCrackle= max(0.0f,  min(100.0f,  (float)_wtof(tb)));
-                GetDlgItemText(s_optPanels[2], ID_OPT_HFI_BASS,  tb,16); g_hfiBassDb = max(0.0f,  min(24.0f,   (float)_wtof(tb)));
-                GetDlgItemText(s_optPanels[2], ID_OPT_HFI_WARM,  tb,16); g_hfiWarmth = max(0.0f,  min(100.0f,  (float)_wtof(tb)));
-            }
             // Display page
             bool wasDark = g_darkMode;
             g_darkMode   = (SendMessage(GetDlgItem(s_optPanels[1], ID_OPT_DARKMODE),  BM_GETCHECK,0,0)==BST_CHECKED);
             g_colPathRelative = (SendMessage(GetDlgItem(s_optPanels[1], ID_OPT_COL_RELPATH), BM_GETCHECK,0,0)==BST_CHECKED);
+            g_artViewEnabled = (SendMessage(GetDlgItem(s_optPanels[1], ID_OPT_ARTVIEW), BM_GETCHECK,0,0)==BST_CHECKED);
+            if (!g_artViewEnabled && g_hwndArtView && IsWindow(g_hwndArtView))
+                CloseArtView();   // feature switched off while the view is open
             if (g_columnView && hListBox) InvalidateRect(hListBox, NULL, FALSE);
             {
                 int newSize = (int)SendMessage(GetDlgItem(s_optPanels[1], ID_OPT_MODERN_SIZE), CB_GETCURSEL, 0, 0);
@@ -13125,6 +16945,7 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             // Setup page
             g_multiInst  = (SendMessage(GetDlgItem(s_optPanels[0], ID_OPT_MULTIINST),    BM_GETCHECK,0,0)==BST_CHECKED);
             g_scrollToPlaying = (SendMessage(GetDlgItem(s_optPanels[0], ID_OPT_SCROLL_PLAY), BM_GETCHECK,0,0)==BST_CHECKED);
+            g_minToTray = (SendMessage(GetDlgItem(s_optPanels[0], ID_OPT_MIN_TRAY), BM_GETCHECK,0,0)==BST_CHECKED);
             g_shazAllowLocal = (SendMessage(GetDlgItem(s_optPanels[0], ID_OPT_SHAZ_LOCAL), BM_GETCHECK,0,0)==BST_CHECKED);
             g_dropAppend = (SendMessage(GetDlgItem(s_optPanels[0], ID_OPT_DROP_APPEND),  BM_GETCHECK,0,0)==BST_CHECKED);
             g_dropLoadDir = (SendMessage(GetDlgItem(s_optPanels[0], ID_OPT_DROP_LOADDIR), BM_GETCHECK,0,0)==BST_CHECKED);
@@ -13155,17 +16976,9 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 g_libDir[0] = L'\0';   // force library dirs to re-resolve
                 ScanPlaylists();
             }
-            ApplyDSP();
             if (g_hwnd) LayoutControls(g_hwnd);
-            // Timestretch page
-            if (s_optPanels[5]) {
-                bool wasPitch = g_pitchEnabled;
-                float wasAmt  = g_pitchSemitones;
-                g_pitchEnabled = (SendMessage(GetDlgItem(s_optPanels[5], ID_OPT_PITCH_ENABLE), BM_GETCHECK,0,0)==BST_CHECKED);
-                wchar_t pbuf[16]; GetWindowText(GetDlgItem(s_optPanels[5], ID_OPT_PITCH_VALUE), pbuf, 16);
-                g_pitchSemitones = max(-12.0f, min(12.0f, (float)_wtof(pbuf)));
-                if (wasPitch != g_pitchEnabled || wasAmt != g_pitchSemitones) ApplyPitch();
-            }
+            // Timestretch page (already live)
+            OptPitchFromControls();
             if (g_darkMode != wasDark) ApplyTheme();
             // Auto-switch audio device if changed
             if (s_optPanels[3]) {
@@ -13177,11 +16990,12 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         int savedIdx = g_currentIndex;
                         double savedPos = GetPlayPos();
                         bool wasPlaying = currentStream && BASS_ChannelIsActive(currentStream) == BASS_ACTIVE_PLAYING;
+                        bool hadSession = (currentStream != 0) || g_radioReconnUrl[0] != 0;   // loaded stream, or URL connecting / reconnect countdown (StopAudio clears both)
                         StopAudio();
                         BASS_Free();
                         if (!BASS_Init(devIdx, 44100, 0, g_hwnd, NULL))
                             BASS_Init(-1, 44100, 0, g_hwnd, NULL);
-                        if (savedIdx >= 0 && savedIdx < (int)g_playlist.size()) {
+                        if (hadSession && savedIdx >= 0 && savedIdx < (int)g_playlist.size()) {
                             PlayIndex(savedIdx);
                             if (savedPos > 1.0) SeekToSeconds(savedPos);
                             if (!wasPlaying && currentStream) {
@@ -13194,6 +17008,7 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 }
             }
             SaveSettings();
+            s_optCommitted = true;
             DestroyWindow(hwnd);
             break;
         }
@@ -13209,11 +17024,26 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 GetIniPath();
                 DeleteFile(g_iniPath);
                 g_iniPath[0] = L'\0';
+                bool oldModern = g_modernStyle, oldCols = g_columnView;
+                int oldSize = g_modernSize;
                 LoadSettings();
                 // Apply all effects
                 ApplyDSP();
                 ApplyPitch();
                 ApplyTheme();
+                // Re-sync the UI that is built from the reloaded globals
+                if (oldSize != g_modernSize) { ClearThumbCache(); if (g_thumbPlaceholder) { DeleteObject(g_thumbPlaceholder); g_thumbPlaceholder = NULL; } }
+                if (g_modernStyle && !g_thumbPlaceholder) g_thumbPlaceholder = CreatePlaceholderBitmap();
+                if (oldModern != g_modernStyle || oldCols != g_columnView) RecreateListbox();
+                if (hColumnHeader) ShowWindow(hColumnHeader, g_columnView ? SW_SHOW : SW_HIDE);
+                if (HMENU hm = GetMenu(g_hwnd)) {
+                    CheckMenuItem(hm, IDM_VIEW_MODERN,  MF_BYCOMMAND | (g_modernStyle ? MF_CHECKED : MF_UNCHECKED));
+                    CheckMenuItem(hm, IDM_VIEW_COLUMNS, MF_BYCOMMAND | (g_columnView ? MF_CHECKED : MF_UNCHECKED));
+                    CheckMenuItem(hm, IDM_PLAY_SHUFFLE, MF_BYCOMMAND | (g_shuffle ? MF_CHECKED : MF_UNCHECKED));
+                    CheckMenuItem(hm, IDM_PLAY_REPEAT,  MF_BYCOMMAND | (g_repeatMode ? MF_CHECKED : MF_UNCHECKED));
+                }
+                UpdateSetsLibMenu(); DrawMenuBar(g_hwnd);
+                if (!g_artViewEnabled && g_hwndArtView && IsWindow(g_hwndArtView)) CloseArtView();
                 // Repaint toggle buttons on main window
                 if (hShuffleBtn)    InvalidateRect(hShuffleBtn,    NULL, TRUE);
                 if (hRepeatBtn)     InvalidateRect(hRepeatBtn,     NULL, TRUE);
@@ -13224,6 +17054,7 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 LayoutControls(g_hwnd); // update star + FX button visibility
                 // Save defaults so exit doesn't overwrite with stale values
                 SaveSettings();
+                s_optCommitted = true;
                 DestroyWindow(hwnd);
             }
             break;
@@ -13271,12 +17102,22 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         // Update edit without triggering EN_CHANGE feedback loop
         HWND hEdit = GetDlgItem(s_optPanels[5], ID_OPT_PITCH_VALUE);
         SetWindowText(hEdit, buf);
+        if (s_optLive) OptPitchFromControls();   // normally already done by the edit's EN_CHANGE
         break;
     }
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) DestroyWindow(hwnd);
         break;
     case WM_DESTROY:
+        // Cancel / Esc / X: undo hotkey edits (they were applied to the live table while capturing)
+        // and the live Audio / Timestretch changes
+        s_optLive = false;
+        if (!s_optCommitted) {
+            for (int i = 0; i < HK_COUNT; i++) { g_hotkeys[i].vk = s_hkSnapVk[i]; g_hotkeys[i].mods = s_hkSnapMods[i]; }
+            OptAudioApply(s_optAudioSnap);
+            OptPitchApply(s_optPitchSnapOn, s_optPitchSnapSt);
+        }
+        s_hkCapturing = false; s_hkEatChar = false;
         g_hwndOptions = NULL;
         for (auto& p : s_optPanels) p = NULL;
         break;
@@ -13326,10 +17167,11 @@ void OpenConvertDialog()
         wc.hIcon = LoadIcon(hInst, MAKEINTRESOURCE(IDI_BILLYPRO));
         wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1); RegisterClass(&wc); convReg = true;
     }
-    // Compute window size so the client area exactly fits the layout (client = 716 x 470)
-    // Controls: cw=700 wide, bottom of buttons at y=452, +18px bottom padding = 470 client height
-    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_THICKFRAME;
-    RECT cr = { 0, 0, 716, 470 };
+    // Window size for the default client area (716 x 470), which is also the minimum;
+    // ConvLayout() fits the controls to any larger size. WS_CLIPCHILDREN: no flicker
+    // from the background erase while the border is dragged.
+    DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_THICKFRAME | WS_CLIPCHILDREN;
+    RECT cr = { 0, 0, CONV_MIN_CW, CONV_MIN_CH };
     AdjustWindowRect(&cr, style, FALSE);
     int dw = cr.right  - cr.left;
     int dh = cr.bottom - cr.top;
@@ -13348,6 +17190,10 @@ void OpenConvertDialog()
 // ============================================================
 //  Search dialog  (F key)
 // ============================================================
+// Path of each result row, parallel to g_searchResults: the playlist can change while this
+// modeless window is open, so the raw indices alone can go stale.
+static std::vector<std::wstring> g_searchPaths;
+
 static void SearchFilter()
 {
     if (!hSearchEdit || !hSearchList) return;
@@ -13356,8 +17202,10 @@ static void SearchFilter()
     wchar_t lq[256]; wcsncpy_s(lq, query, _TRUNCATE);
     CharLowerW(lq);
 
+    SendMessage(hSearchList, WM_SETREDRAW, FALSE, 0);   // one repaint instead of one per inserted row
     SendMessage(hSearchList, LB_RESETCONTENT, 0, 0);
     g_searchResults.clear();
+    g_searchPaths.clear();
 
     for (int i = 0; i < (int)g_playlist.size(); ++i) {
         wchar_t lname[MAX_PATH]; wcsncpy_s(lname, g_playlist[i].display, _TRUNCATE);
@@ -13365,17 +17213,34 @@ static void SearchFilter()
         if (lq[0] == L'\0' || wcsstr(lname, lq) != NULL) {
             SendMessage(hSearchList, LB_ADDSTRING, 0, (LPARAM)g_playlist[i].display);
             g_searchResults.push_back(i);
+            g_searchPaths.push_back(g_playlist[i].path);
         }
     }
     if (!g_searchResults.empty())
         SendMessage(hSearchList, LB_SETCURSEL, 0, 0);
+    SendMessage(hSearchList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(hSearchList, NULL, TRUE);
+}
+
+// Playlist index of result row 'sel', re-resolved by path when the playlist changed since the
+// filter last ran (-1 = no such row / track no longer in the playlist).
+static int SearchResolveIndex(int sel)
+{
+    if (sel < 0 || sel >= (int)g_searchResults.size() || sel >= (int)g_searchPaths.size()) return -1;
+    int idx = g_searchResults[sel];
+    const wchar_t* p = g_searchPaths[sel].c_str();
+    if (idx >= 0 && idx < (int)g_playlist.size() && _wcsicmp(g_playlist[idx].path, p) == 0) return idx;
+    for (int i = 0; i < (int)g_playlist.size(); i++)
+        if (_wcsicmp(g_playlist[i].path, p) == 0) return i;
+    return -1;
 }
 
 static void SearchPlaySelected()
 {
     int sel = (int)SendMessage(hSearchList, LB_GETCURSEL, 0, 0);
     if (sel == LB_ERR || sel >= (int)g_searchResults.size()) return;
-    int idx = g_searchResults[sel];
+    int idx = SearchResolveIndex(sel);
+    if (idx < 0) { SearchFilter(); return; }
     if (g_hwndSearch) DestroyWindow(g_hwndSearch);
     PlayIndex(idx);
 }
@@ -13403,16 +17268,18 @@ static void SearchDeleteSelected()
     if (!hSearchList) return;
     int sel = (int)SendMessage(hSearchList, LB_GETCURSEL, 0, 0);
     if (sel == LB_ERR || sel >= (int)g_searchResults.size()) return;
-    int playlistIdx = g_searchResults[sel];
-    if (playlistIdx < 0 || playlistIdx >= (int)g_playlist.size()) return;
+    int playlistIdx = SearchResolveIndex(sel);
+    if (playlistIdx < 0) { SearchFilter(); return; }
 
     bool wasPlaying = (playlistIdx == g_currentIndex);
+    if (wasPlaying) StopAudio();   // before the erase: StopAudio logs the history position of g_playlist[g_currentIndex]
+    SnapshotEraseByPath(g_playlist[playlistIdx].path);
     g_playlist.erase(g_playlist.begin() + playlistIdx);
-    SendMessage(hListBox, LB_DELETESTRING, playlistIdx, 0);
-    if (wasPlaying) StopAudio();
+    if (!g_browserActive) SendMessage(hListBox, LB_DELETESTRING, playlistIdx, 0);
+    if (playlistIdx < g_currentIndex) g_currentIndex--;   // rows above the current track shift it up
     RebuildShuffleOrder();
     g_currentIndex = min(g_currentIndex, (int)g_playlist.size() - 1);
-    if (!g_playlist.empty())
+    if (!g_browserActive && !g_playlist.empty())
         SendMessage(hListBox, LB_SETCURSEL, max(0, g_currentIndex), 0);
     UpdateStatusBar();
 
@@ -13446,10 +17313,11 @@ LRESULT CALLBACK SearchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             wchar_t defName[MAX_PATH];
             wchar_t query[128] = L"Search Results";
             if (hSearchEdit) GetWindowText(hSearchEdit, query, 128);
+            if (!query[0]) wcscpy_s(query, L"Search Results");
             // Sanitize query for filename
             for (wchar_t* p = query; *p; p++)
                 if (*p==L'\\'||*p==L'/'||*p==L':'||*p==L'*'||*p==L'?'||*p==L'"'||*p==L'<'||*p==L'>'||*p==L'|') *p=L'_';
-            swprintf_s(defName, L"%s\\%s.bpp", g_plDir, query);
+            _snwprintf_s(defName, _countof(defName), _TRUNCATE, L"%s\\%s.bpp", g_plDir, query);
             OPENFILENAME ofn = {};
             ofn.lStructSize = sizeof(ofn);
             ofn.hwndOwner = hwnd;
@@ -13463,10 +17331,7 @@ LRESULT CALLBACK SearchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             if (GetSaveFileName(&ofn)) {
                 FILE* f = _wfopen(defName, L"w,ccs=UTF-8");
                 if (f) {
-                    for (int idx : g_searchResults) {
-                        if (idx >= 0 && idx < (int)g_playlist.size())
-                            fwprintf(f, L"%s\n", g_playlist[idx].path);
-                    }
+                    for (auto& sp : g_searchPaths) fwprintf(f, L"%s\n", sp.c_str());
                     fclose(f);
                     ScanPlaylists();
                     wchar_t msg[128];
@@ -13500,7 +17365,13 @@ LRESULT CALLBACK SearchWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
         if (wParam == VK_RETURN) { SearchPlaySelected(); return 0; }
-        if (wParam == VK_DELETE) { SearchDeleteSelected(); return 0; }
+        break;
+    case WM_SETFOCUS:
+        // Re-activation leaves focus on the frame, where typing would fire the global hotkeys
+        if (hSearchEdit) SetFocus(hSearchEdit);
+        return 0;
+    case WM_VKEYTOITEM:
+        if ((HWND)lParam == hSearchList && LOWORD(wParam) == VK_DELETE) { SearchDeleteSelected(); return -2; }
         break;
     case WM_MEASUREITEM: {
         MEASUREITEMSTRUCT* ms = (MEASUREITEMSTRUCT*)lParam;
@@ -13630,6 +17501,7 @@ void OpenSearchDialog()
     hSearchEdit = CreateWindowEx(WS_EX_CLIENTEDGE, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
         8, 8, 344, 26, hDlg, (HMENU)ID_SEARCH_EDIT, hInst, NULL);
+    SendMessage(hSearchEdit, EM_LIMITTEXT, 511, 0);   // message-loop Ctrl+Backspace handler reads into txt[512]
     SendMessage(hSearchEdit, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
     // Subclass edit to catch Enter / Escape
@@ -13638,7 +17510,7 @@ void OpenSearchDialog()
 
     hSearchList = CreateWindowEx(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT
-        | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
+        | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_WANTKEYBOARDINPUT,
         8, 42, 344, 330, hDlg, (HMENU)ID_SEARCH_LIST, hInst, NULL);
     SendMessage(hSearchList, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
     SendMessage(hSearchList, LB_SETITEMHEIGHT, 0, 20);
@@ -13723,6 +17595,7 @@ void ApplyTheme()
         RedrawWindow(g_hwnd, NULL, NULL,
             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
     }
+    if (g_hwndConvert && IsWindow(g_hwndConvert)) SendMessage(g_hwndConvert, WM_CONV_THEME, 0, 0);
 }
 
 void CreateFonts()
@@ -13795,11 +17668,11 @@ static TagCache& GetTagsForFile(const wchar_t* path)
         const char* tags = BASS_ChannelGetTags(s, BASS_TAG_OGG);
         if (tags) {
             for (const char* t = tags; *t; t += strlen(t) + 1) {
-                wchar_t wval[256];
+                wchar_t wval[256] = {};
                 auto readTag = [&](const char* name, std::wstring& out) {
                     int nl = (int)strlen(name);
                     if (_strnicmp(t, name, nl) == 0 && t[nl] == '=') {
-                        MultiByteToWideChar(CP_UTF8, 0, t + nl + 1, -1, wval, 256);
+                        MultiByteToWideChar(CP_UTF8, 0, t + nl + 1, -1, wval, 255);
                         out = wval;
                     }
                 };
@@ -13904,6 +17777,7 @@ static TagCache& GetTagsForFile(const wchar_t* path)
                         const FLAC__StreamMetadata_VorbisComment& vc = blk->data.vorbis_comment;
                         for (FLAC__uint32 i = 0; i < vc.num_comments; i++) {
                             const char* e = (const char*)vc.comments[i].entry;
+                            if (!e) continue;   // libFLAC leaves entry NULL for a zero-length comment
                             wchar_t wv[512] = {};
                             auto readVC = [&](const char* name, std::wstring& out) {
                                 if (!out.empty()) return;
@@ -13944,6 +17818,15 @@ static double QuickFileDuration(const wchar_t* path)
     if (len < 0) len = 0;
     g_durCache[key] = len;
     return len;
+}
+
+// Drop the cached tags/duration of a file whose tags were just rewritten
+static void ColumnCacheForget(const wchar_t* path)
+{
+    if (!path || !path[0]) return;
+    std::wstring key(path);
+    g_tagCache.erase(key);
+    g_durCache.erase(key);
 }
 
 static void SyncColumnView()
@@ -14033,19 +17916,25 @@ static void GetColumnText(int colId, int trackIdx, const wchar_t* trackPath,
     if (raw[0] == L'\u25B6' && raw[1] == L' ') raw += 2;
     bool isUrl = trackPath && (_wcsnicmp(trackPath, L"http", 4) == 0);
 
+    // Real extension of the row: local rows -> from the path; URL rows -> only if the display
+    // itself ends in an audio extension. The display text is not always a bare file name
+    // (station names, Play History "name.mp3    [date]" rows, favourites with custom names).
+    const wchar_t* extDot = NULL;
+    if (trackPath && !isUrl) extDot = wcsrchr(Filename(trackPath), L'.');
+    else if (IsAudio(raw))   extDot = wcsrchr(raw, L'.');
+
     switch (colId) {
     case COL_NAME: {
         wcsncpy_s(out, maxLen, raw, _TRUNCATE);
         // Only strip extension if the Extension column is visible
-        if (g_colVisible[COL_EXT]) {
-            wchar_t* dot = wcsrchr(out, L'.');
-            if (dot) *dot = 0;
+        if (g_colVisible[COL_EXT] && extDot && extDot[1]) {
+            size_t ol = wcslen(out), el = wcslen(extDot);
+            if (ol > el && _wcsicmp(out + ol - el, extDot) == 0) out[ol - el] = 0;
         }
         break;
     }
     case COL_EXT: {
-        const wchar_t* dot = wcsrchr(raw, L'.');
-        if (dot) wcsncpy_s(out, maxLen, dot + 1, _TRUNCATE);
+        if (extDot) wcsncpy_s(out, maxLen, extDot + 1, _TRUNCATE);
         break;
     }
     case COL_DURATION: {
@@ -14056,17 +17945,36 @@ static void GetColumnText(int colId, int trackIdx, const wchar_t* trackPath,
         break;
     }
     case COL_PATH:
+        if (isUrl) break;   // URLs: no folder to show (and never expose tokens)
         if (trackPath) {
             wchar_t tmp[MAX_PATH];
             wcsncpy_s(tmp, trackPath, _TRUNCATE);
             wchar_t* lastSep = wcsrchr(tmp, L'\\');
             if (lastSep) *lastSep = 0;
-            // Option: show path relative to the loaded playlist folder
-            if (g_colPathRelative && g_playlistRoot[0]) {
-                size_t rl = wcslen(g_playlistRoot);
-                if (_wcsnicmp(tmp, g_playlistRoot, rl) == 0 &&
-                    (tmp[rl] == L'\\' || tmp[rl] == L'\0')) {
-                    const wchar_t* rel = tmp + rl;
+            // Option: show the path relative to the configured Media Folders
+            // (longest match wins), falling back to the loaded playlist folder.
+            // Checking only g_playlistRoot made the option a no-op for tracks
+            // loaded from .bpp playlists, the browser, or a restored session.
+            if (g_colPathRelative) {
+                const wchar_t* base = NULL; size_t baseLen = 0;
+                for (auto& f : g_mediaFolders) {
+                    size_t fl = f.size();
+                    while (fl > 0 && f[fl-1] == L'\\') fl--;   // "G:\" -> "G:"
+                    if (fl > baseLen && _wcsnicmp(tmp, f.c_str(), fl) == 0 &&
+                        (tmp[fl] == L'\\' || tmp[fl] == L'\0')) {
+                        base = f.c_str(); baseLen = fl;
+                    }
+                }
+                if (!base && g_playlistRoot[0]) {
+                    size_t rl = wcslen(g_playlistRoot);
+                    while (rl > 0 && g_playlistRoot[rl-1] == L'\\') rl--;
+                    if (rl > 0 && _wcsnicmp(tmp, g_playlistRoot, rl) == 0 &&
+                        (tmp[rl] == L'\\' || tmp[rl] == L'\0')) {
+                        base = g_playlistRoot; baseLen = rl;
+                    }
+                }
+                if (base) {
+                    const wchar_t* rel = tmp + baseLen;
                     if (*rel == L'\\') rel++;
                     wcsncpy_s(out, maxLen, *rel ? rel : L".", _TRUNCATE);
                     break;
@@ -14159,9 +18067,16 @@ static void AutoFitColumn(int headerIdx)
     InvalidateRect(hListBox, NULL, FALSE);
 }
 
+static void RestoreUnsortedPlaylist();   // defined below (sort section)
+
 static void ShowColumnPickerMenu(HWND hwnd, POINT pt)
 {
     HMENU hm = CreatePopupMenu();
+    // Sorting: discoverable way back to the unsorted order (same as the
+    // third click on the sorted column)
+    AppendMenu(hm, MF_STRING | ((g_unsortedPlaylist.empty() || g_browserActive) ? MF_GRAYED : 0),
+        10200, L"Restore Original Order");
+    AppendMenu(hm, MF_SEPARATOR, 0, NULL);
     // Size to fit options
     AppendMenu(hm, MF_STRING, 10100, L"Size Column to Fit");
     AppendMenu(hm, MF_STRING, 10101, L"Size All Columns to Fit");
@@ -14179,7 +18094,12 @@ static void ShowColumnPickerMenu(HWND hwnd, POINT pt)
 
     int cmd = (int)TrackPopupMenu(hm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL);
     DestroyMenu(hm);
-    if (cmd == 10100 && clickedCol >= 0) {
+    if (cmd == 10200) {
+        g_sortCol = -1; g_sortAsc = true;
+        RestoreUnsortedPlaylist();
+        if (hColumnHeader) InvalidateRect(hColumnHeader, NULL, FALSE); // clear arrow
+        if (hListBox) InvalidateRect(hListBox, NULL, FALSE);
+    } else if (cmd == 10100 && clickedCol >= 0) {
         AutoFitColumn(clickedCol);
         SaveSettings();
     } else if (cmd == 10101) {
@@ -14235,6 +18155,9 @@ static void RebuildListboxAfterSort(const wchar_t* curPath)
     }
     SendMessage(hListBox, WM_SETREDRAW, TRUE, 0);
     if (curPath && curPath[0]) {
+        // Reset first: if the path is gone from the (restored) list, a stale
+        // index would point at an arbitrary — or out-of-range — row.
+        g_currentIndex = -1;
         for (int i = 0; i < (int)g_playlist.size(); i++) {
             if (_wcsicmp(g_playlist[i].path, curPath) == 0) {
                 g_currentIndex = i;
@@ -14258,14 +18181,54 @@ static void SortPlaylistByColumn(int colId, bool ascending)
     if (g_unsortedPlaylist.empty())
         g_unsortedPlaylist = g_playlist;
 
-    std::sort(g_playlist.begin(), g_playlist.end(),
-        [colId, ascending](const Track& a, const Track& b) {
-            wchar_t ta[1024] = {}, tb[1024] = {};
-            GetColumnText(colId, 0, a.path, a.display, ta, _countof(ta));
-            GetColumnText(colId, 0, b.path, b.display, tb, _countof(tb));
-            int cmp = _wcsicmp(ta, tb);
-            return ascending ? (cmp < 0) : (cmp > 0);
-        });
+    // stable_sort everywhere: rows that compare EQUAL keep their current
+    // arrangement, so successive column clicks layer (e.g. Track# then
+    // Artist = per-artist track order).
+    if (colId == COL_DURATION || colId == COL_SIZE) {
+        // Numeric columns must sort by VALUE — comparing the rendered text
+        // misorders across boundaries ("1:00:00" vs "9:59", "9.5 MB" vs
+        // "700 KB"). Decorate-sort-undecorate: compute each key once.
+        struct Row { Track t; double key; };
+        std::vector<Row> rows; rows.reserve(g_playlist.size());
+        for (auto& t : g_playlist) {
+            double k = -1.0;   // URLs / unreadable files sort first
+            if (!IsUrlPath(t.path)) {
+                if (colId == COL_DURATION) {
+                    k = QuickFileDuration(t.path);
+                } else {
+                    WIN32_FILE_ATTRIBUTE_DATA fa = {};
+                    if (GetFileAttributesEx(t.path, GetFileExInfoStandard, &fa))
+                        k = (double)(((ULONGLONG)fa.nFileSizeHigh << 32) | fa.nFileSizeLow);
+                }
+            }
+            rows.push_back({ t, k });
+        }
+        std::stable_sort(rows.begin(), rows.end(),
+            [ascending](const Row& a, const Row& b) {
+                return ascending ? (a.key < b.key) : (a.key > b.key);
+            });
+        for (size_t i = 0; i < rows.size(); i++) g_playlist[i] = rows[i].t;
+    } else {
+        // StrCmpLogicalW = Explorer-style natural compare, so "2" sorts
+        // before "10" and "asot-99" before "asot-102".
+        std::stable_sort(g_playlist.begin(), g_playlist.end(),
+            [colId, ascending](const Track& a, const Track& b) {
+                int cmp;
+                if (colId == COL_PATH) {
+                    // Sort by the FULL path (folder + file name), not the
+                    // folder-only column text — ascending recreates the
+                    // natural "file path -> file name" order of a folder
+                    // import.
+                    cmp = StrCmpLogicalW(a.path, b.path);
+                } else {
+                    wchar_t ta[1024] = {}, tb[1024] = {};
+                    GetColumnText(colId, 0, a.path, a.display, ta, _countof(ta));
+                    GetColumnText(colId, 0, b.path, b.display, tb, _countof(tb));
+                    cmp = StrCmpLogicalW(ta, tb);
+                }
+                return ascending ? (cmp < 0) : (cmp > 0);
+            });
+    }
     RebuildListboxAfterSort(curPath);
 }
 
@@ -14299,6 +18262,9 @@ static LRESULT CALLBACK HdrSubProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_hdrHotItem = -1;
         InvalidateRect(hwnd, NULL, FALSE);
     }
+    // (header right-clicks must flow through to the control so NM_RCLICK
+    //  reaches the parent — the column picker menu depends on it; the
+    //  "Restore Original Order" entry lives inside ShowColumnPickerMenu)
     if (g_darkMode) {
         if (msg == WM_ERASEBKGND) {
             HDC dc = (HDC)wp; RECT rc; GetClientRect(hwnd, &rc);
@@ -14395,7 +18361,8 @@ void LayoutControls(HWND hwnd)
     // Library button: far right, next to vol bar — only when media folders set.
     // Back button: appears for the local browser OR a Sets.LIVE playlist
     // (to return to the directory), positioned left of Library if it's shown.
-    bool showBack = (g_browserActive || g_browserReturn || g_setsReturnActive);
+    // ...and whenever a view is open on top of another one (Back = leave it)
+    bool showBack = (g_browserActive || g_browserReturn || g_setsReturnActive || !g_viewStack.empty());
     // Keep the ★ button visible while browser mode is active even with no
     // media folders configured (e.g. "Open File Location in Billy" on a track
     // outside any root) — it's the designed way back out of the browser.
@@ -14480,15 +18447,28 @@ void HandleDrop(HDROP hd)
 {
     UINT n = DragQueryFile(hd, 0xFFFFFFFF, NULL, 0);
 
-    // If replace mode, clear before adding anything
-    if (!g_dropAppend) ClearPlaylist();
+    // Appending: leave every view first (Favorites / playlist / history / media
+    // browser), so the dropped tracks land in the real playlist instead of a
+    // view's temporary list (where a Favorites drag-reorder would even save them
+    // as favorites). Replace mode: clear before adding anything (drops the views).
+    if (g_dropAppend) ViewReturnToBase();
+    else ClearPlaylist();
+
+    // Load a folder at most once per drop: with "load parent folder" on, several
+    // files dropped from one folder would otherwise append it once per file.
+    std::vector<std::wstring> loadedDirs;
+    auto addFolderOnce = [&](const wchar_t* dir) {
+        for (auto& d : loadedDirs) if (_wcsicmp(d.c_str(), dir) == 0) return;
+        loadedDirs.push_back(dir);
+        AddFolder(dir);
+    };
 
     for (UINT i = 0; i < n; i++) {
         wchar_t p[MAX_PATH]; DragQueryFile(hd, i, p, MAX_PATH);
         DWORD a = GetFileAttributes(p);
         if (a == INVALID_FILE_ATTRIBUTES) continue;
         if (a & FILE_ATTRIBUTE_DIRECTORY)
-            AddFolder(p);
+            addFolderOnce(p);
         else if (IsM3U(p))
             LoadM3UFromPath(p, true);  // always append M3U contents on drop
         else if (_wcsicmp(wcsrchr(p, L'.') ? wcsrchr(p, L'.') : L"", L".bpp") == 0) {
@@ -14504,14 +18484,15 @@ void HandleDrop(HDROP hd)
                 wchar_t* sep = wcsrchr(folder, L'\\');
                 if (!sep) sep = wcsrchr(folder, L'/');
                 if (sep) *sep = 0;
-                AddFolder(folder);
+                addFolderOnce(folder);
             } else {
                 AddTrack(p);
             }
         }
     }
     RebuildShuffleOrder();
-    if (!g_playlist.empty() && g_currentIndex < 0) {
+    // Still playing: its row in the list, or -1 — never row 0
+    if (!SyncCurrentIndexToPlaying() && !g_playlist.empty() && g_currentIndex < 0 && !currentStream) {
         g_currentIndex = 0;
         SendMessage(hListBox, LB_SETSEL, FALSE, (LPARAM)-1);
         SendMessage(hListBox, LB_SETCURSEL, 0, 0);
@@ -14592,7 +18573,7 @@ bool HandleGlobalKey(WPARAM vk)
         InvalidateRect(hMonoBtn, NULL, TRUE); return true;
     case HK_BASSBOOST:
         g_bassBoost = !g_bassBoost; ApplyDSP();
-        InvalidateRect(hBassBoostBtn, NULL, TRUE); return true;
+        InvalidateRect(hBassBoostBtn, NULL, TRUE); OptAudioSyncBassControls(); return true;
     case HK_NORMALIZE:
         g_normalize = !g_normalize; ApplyDSP();
         InvalidateRect(hNormalizeBtn, NULL, TRUE); return true;
@@ -14601,6 +18582,8 @@ bool HandleGlobalKey(WPARAM vk)
         return true;
     case HK_REFRESH:
         RefreshPlaylistFolder(); return true;
+    case HK_GOTOPLAYING:
+        GoToPlayingTrack(); return true;
     }
     return false;
 }
@@ -14651,16 +18634,20 @@ static LRESULT CALLBACK StatusBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 int nameAreaW = panelW - prefSz.cx;
 
                 if (nameSz.cx > nameAreaW && nameAreaW > 20) {
-                    // Need scrolling on filename part
-                    if (wcscmp(text, g_stLastText) != 0) {
+                    // Need scrolling on filename part. Also (re)start when the timer
+                    // is not running: it is killed once the text fits (window widened)
+                    // and the text is still the same when the window narrows again.
+                    if (!g_stScrolling || wcscmp(text, g_stLastText) != 0) {
                         wcsncpy_s(g_stLastText, text, _TRUNCATE);
-                        g_stNameW = nameSz.cx; g_stNameAreaW = nameAreaW;
                         g_stScrollX = 0; g_stPause = 30;
                         if (!g_stScrolling) {
                             SetTimer(g_hwnd, IDT_STATUS_SCROLL, 50, NULL);
                             g_stScrolling = true;
                         }
                     }
+                    // Every paint, not only on a text change: a resize changes the
+                    // widths the scroll timer wraps against.
+                    g_stNameW = nameSz.cx; g_stNameAreaW = nameAreaW;
                     // Draw prefix (static)
                     if (prefixLen > 0) {
                         RECT pr2 = prc; pr2.right = pr2.left + prefSz.cx;
@@ -14826,12 +18813,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (hTip) {
                 SendMessage(hTip, TTM_SETMAXTIPWIDTH, 0, 340);
                 struct { HWND btn; const wchar_t* txt; } tips[] = {
-                    { hNormalizeBtn, L"Loud: boosts quiet tracks up to 0 dB and limits peaks.\r\nRight-click: mode picker (files) or intensity slider (radio/streams)." },
-                    { hBassBoostBtn, L"Bass Boost: adds low-end punch with a soft-clip limiter.\r\nAdjust frequency and gain in Settings → Audio." },
-                    { hShuffleBtn,   L"Shuffle: play the tracks in random order." },
-                    { hRepeatBtn,    L"Repeat: cycle Off → Track → Playlist → Play Once.\r\nRight-click to pick a mode directly." },
-                    { hMonoBtn,      L"Mono: mix both channels down to a single mono signal." },
-                    { hDspBtn,       L"DSP: toggle the extra effects (Reverb / Saturation / Vinyl / HiFi).\r\nConfigure them in Settings → Audio." },
+                    { hNormalizeBtn, L"Loud\r\nRight-click for modes" },
+                    { hBassBoostBtn, L"Bass Boost\r\nRight-click for modes" },
+                    { hShuffleBtn,   L"Shuffle\r\nRight-click for modes" },
+                    { hRepeatBtn,    L"Repeat\r\nRight-click for modes" },
+                    { hMonoBtn,      L"Mono\r\nRight-click for modes" },
+                    { hDspBtn,       L"DSP Effects\r\nSet up in Settings > Audio" },
                 };
                 for (auto& t : tips) {
                     if (!t.btn) continue;
@@ -14895,6 +18882,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
         // Taskbar thumbnail toolbar (Win7+)
         g_WM_TASKBARBUTTONCREATED = RegisterWindowMessage(L"TaskbarButtonCreated");
+        g_WM_TASKBARCREATED = RegisterWindowMessage(L"TaskbarCreated");
         g_thumbIcons[0] = CreateThumbIcon(L"\u23EE");  // ⏮ previous
         g_thumbIcons[1] = CreateThumbIcon(L"\u25B6");  // ▶ play
         g_thumbIcons[2] = CreateThumbIcon(L"\u23F8");  // ⏸ pause
@@ -14910,9 +18898,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
-            // Hide from taskbar, add tray icon
-            AddTrayIcon(hwnd);
-            ShowWindow(hwnd, SW_HIDE);
+            // Default: normal minimize (stays on the taskbar). Optional:
+            // hide from the taskbar into the tray (Options -> Setup).
+            if (g_minToTray) {
+                AddTrayIcon(hwnd);
+                if (g_trayAdded) ShowWindow(hwnd, SW_HIDE);
+            }
             return 0;
         }
         LayoutControls(hwnd);
@@ -15253,6 +19244,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 InvalidateRect(hListBox, NULL, FALSE);
                 break;
             case HDN_ITEMCLICK: {  // column header clicked — sort
+                if (g_browserActive) break;   // columns sort the playlist, not the folder browser
                 NMHEADER* nhdr = (NMHEADER*)lParam;
                 HDITEM hdi = {}; hdi.mask = HDI_LPARAM;
                 Header_GetItem(hColumnHeader, nhdr->iItem, &hdi);
@@ -15314,6 +19306,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             wchar_t* path = (wchar_t*)cds->lpData;
             DWORD a = GetFileAttributes(path);
             if (a != INVALID_FILE_ATTRIBUTES) {
+                // Leave every view first (Favorites / playlist / history / folder
+                // browser): the list must show the playlist that is loaded below.
+                if ((a & FILE_ATTRIBUTE_DIRECTORY) || IsM3U(path) || IsAudio(path))
+                    ViewReturnToBase();
                 if (a & FILE_ATTRIBUTE_DIRECTORY) {
                     LoadFolder(path);
                 } else if (IsM3U(path)) {
@@ -15326,6 +19322,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     LoadFolder(folder);
                     for (int i = 0; i < (int)g_playlist.size(); i++)
                         if (_wcsicmp(g_playlist[i].path, path) == 0) { PlayIndex(i); break; }
+                    // Fresh list — always reveal the file the user opened
+                    GoToPlayingTrack();
                 }
             }
             SetForegroundWindow(hwnd);
@@ -15338,7 +19336,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (wParam == IDT_PLAYBACK && currentStream && !g_seekDragging) {
             static DWORD s_lastTimeTick = 0;
             DWORD now = GetTickCount();
-            if (now - s_lastTimeTick >= 200) { s_lastTimeTick = now; UpdateTimeDisplays(); }
+            if (now - s_lastTimeTick >= 200) { s_lastTimeTick = now; UpdateTimeDisplays(); RefreshPreloadIfStale(); }
             InvalidateRect(hSeekCanvas, NULL, FALSE);
             // Direct stream: refresh the download/cache info once a second
             // (right status panel only, so the scrolling name isn't reset)
@@ -15420,7 +19418,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                         if (wcscmp(newMeta, g_radioNowPlaying) != 0) {
                             // Station history: the previous track just ended — log it
                             // with its end time as a row in the playlist view
-                            if (g_radioNowPlaying[0] && !g_browserActive &&
+                            // Not in the Favorites view: its rows are persisted to
+                            // favorites.bpp by path (drag-reorder / Delete)
+                            if (g_radioNowPlaying[0] && !g_browserActive && !g_favActive &&
                                 g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size()) {
                                 SYSTEMTIME ht; GetLocalTime(&ht);
                                 Track h = {};
@@ -15469,6 +19469,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (chState == BASS_ACTIVE_STOPPED || chState == 0) {
                 if (g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size())
                     wcsncpy_s(g_radioReconnUrl, g_playlist[g_currentIndex].path, _TRUNCATE);
+                g_recDsp = 0;   // the record DSP dies with this stream; ApplyDSP() re-attaches it after the reconnect
                 BASS_StreamFree(currentStream);
                 currentStream = 0;
                 g_radioStream = 0;
@@ -15478,13 +19479,20 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
         }
         if (wParam == IDT_SEEK_REPEAT && g_seekKeyHeld) {
-            g_seekRepeatCount++;
-            if (g_seekRepeatCount == 3) {
+            // The key-up can be lost (focus moved to another app, a modal loop
+            // took it): stop scrubbing as soon as the arrow isn't physically down.
+            if (!(GetAsyncKeyState(g_seekKeyDir > 0 ? VK_RIGHT : VK_LEFT) & 0x8000)) {
+                g_seekKeyHeld = false;
                 KillTimer(hwnd, IDT_SEEK_REPEAT);
-                SetTimer(hwnd, IDT_SEEK_REPEAT, 80, NULL);
+            } else {
+                g_seekRepeatCount++;
+                if (g_seekRepeatCount == 3) {
+                    KillTimer(hwnd, IDT_SEEK_REPEAT);
+                    SetTimer(hwnd, IDT_SEEK_REPEAT, 80, NULL);
+                }
+                float step = (g_seekRepeatCount >= 3) ? g_seekStep * 4.0f : g_seekStep;
+                SeekToSeconds(GetPlayPos() + g_seekKeyDir * step);
             }
-            float step = (g_seekRepeatCount >= 3) ? g_seekStep * 4.0f : g_seekStep;
-            SeekToSeconds(GetPlayPos() + g_seekKeyDir * step);
         }
         if (wParam == IDT_LOUD_HINT) {
             KillTimer(hwnd, IDT_LOUD_HINT);
@@ -15580,8 +19588,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // Dynamically rebuild Playlists submenu when the Library menu opens
         if ((HMENU)wParam == g_hPlSubMenu && g_hPlSubMenu) {
             // Clear existing items
-            while (GetMenuItemCount(g_hPlSubMenu) > 0)
+            while (GetMenuItemCount(g_hPlSubMenu) > 0) {
+                MenuFreeItemText(g_hPlSubMenu, 0, TRUE);
                 DeleteMenu(g_hPlSubMenu, 0, MF_BYPOSITION);
+            }
             ScanPlaylists();
             for (int i = 0; i < (int)g_bppPlaylists.size() && i < 90; i++) {
                 wchar_t esc[300]; MenuEscapeAmp(g_bppPlaylists[i].name.c_str(), esc, 300);
@@ -15590,10 +19600,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (!g_bppPlaylists.empty())
                 AppendMenu(g_hPlSubMenu, MF_SEPARATOR, 0, NULL);
             AppendMenu(g_hPlSubMenu, MF_STRING, IDM_LIB_PL_MANAGE, L"Open Playlists Folder...");
-            // Checkmark the active playlist
+            // Checkmark the playlist shown as the live view — by path: the list was
+            // just rescanned, so a remembered index may name a different playlist
             for (int i = 0; i < (int)g_bppPlaylists.size() && i < 90; i++)
                 CheckMenuItem(g_hPlSubMenu, IDM_LIB_PL_BASE + i,
-                    MF_BYCOMMAND | (g_libActivePlaylist == i ? MF_CHECKED : MF_UNCHECKED));
+                    MF_BYCOMMAND | ((g_libActivePlaylist >= 0 &&
+                        _wcsicmp(g_bppPlaylists[i].filePath.c_str(), g_libActivePlPath.c_str()) == 0) ? MF_CHECKED : MF_UNCHECKED));
             // Convert new items to owner-draw for dark mode
             if (g_darkMode) MenuInitOwnerDraw(g_hPlSubMenu);
         }
@@ -15622,9 +19634,20 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 MF_BYCOMMAND | (g_repeatMode ? MF_CHECKED : MF_UNCHECKED));
             InvalidateRect(hRepeatBtn, NULL, TRUE); PreloadNext(); break;
         case ID_BTN_BACK: {
-            if (g_setsReturnActive) {
+            ViewKind live = LiveViewKind();
+            if (live == VIEW_FAVORITES || live == VIEW_HISTORY || live == VIEW_BPP) {
+                // Leave the library view: back to whatever was showing under it
+                ViewPopApply();
+            } else if (g_setsReturnActive) {
                 // Reopen the Sets.LIVE browser at the folder we streamed from
                 OpenSetsLiveDialog(g_setsReturnPath.c_str());
+            } else if (g_browserActive && !g_viewStack.empty() && g_browserPath[0] &&
+                       ((!g_browserEntryPath.empty() && _wcsicmp(g_browserPath, g_browserEntryPath.c_str()) == 0) ||
+                        !IsInMediaRoots(g_browserPath))) {
+                // Browser opened by "Open File Location in Billy": Back at the
+                // folder it opened, or outside the media folders (where [..]
+                // would only climb further away), leaves it
+                ViewPopApply();
             } else if (g_browserActive && !g_browserItems.empty() && g_browserItems[0].isDir
                 && wcsstr(g_browserItems[0].display, L"[..]") != NULL) {
                 // Navigate back one level in the browser
@@ -15635,6 +19658,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_browserActive = true;
                 FillBrowser(g_browserReturnPath);
                 LayoutControls(hwnd);
+            } else if (!g_viewStack.empty()) {
+                // Top of the media browser: leave it (back to the view under it)
+                ViewPopApply();
             }
             break;
         }
@@ -15650,7 +19676,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             }
             break;
         case ID_BTN_BASSBOOST:
-            g_bassBoost = !g_bassBoost; ApplyDSP(); InvalidateRect(hBassBoostBtn, NULL, TRUE); break;
+            g_bassBoost = !g_bassBoost; ApplyDSP(); InvalidateRect(hBassBoostBtn, NULL, TRUE);
+            OptAudioSyncBassControls(); break;
         case ID_BTN_DSP:
             g_dspBypass = !g_dspBypass;
             ApplyDSP();
@@ -15661,34 +19688,25 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             else StartRecording();
             break;
         case ID_BTN_MEDIA: {
-            // Allow toggle-OFF even with no media folders configured, so the
+            // Live browser: leave it (back to the view under it, the real
+            // playlist gets the playing track). Open underneath another view:
+            // return to it. Both work with no media folders configured, so the
             // browser opened via "Open File Location in Billy" can be exited.
-            if (g_mediaFolders.empty() && !g_mediaActive) break;
-            if (!g_mediaActive) {
-                // Activate: save current playlist, show folder browser — keep audio playing
-                g_savedPlaylist = g_playlist;
+            if (!ViewToggleOrUnwind(VIEW_BROWSER, L"")) {
+                if (g_mediaFolders.empty()) break;
+                // Open on top of whatever shows — keep audio playing: the list
+                // stays in g_playlist as the hidden play queue (Next / Prev)
+                ViewPush(false);
                 g_mediaActive = true;
                 g_browserActive = true;
+                g_browserEntryPath.clear();   // opened at the media roots, not a track's folder
+                g_browserReturn = false;
+                g_browserReturnPath[0] = L'\0';
                 // Multiple roots: show virtual root; single root: go directly into it
                 if (g_mediaFolders.size() > 1)
                     FillBrowser(L"");
                 else
                     FillBrowser(g_mediaFolders[0].c_str());
-            } else {
-                // Deactivate: restore old playlist view — keep audio playing
-                g_mediaActive = false;
-                g_browserActive = false;
-                g_browserReturn = false;
-                g_browserItems.clear();
-                // Restore saved playlist to listbox without stopping playback
-                g_playlist = g_savedPlaylist;
-                g_savedPlaylist.clear();
-                g_currentIndex = -1;  // position in restored playlist is unknown
-                SendMessage(hListBox, LB_RESETCONTENT, 0, 0);
-                for (auto& t : g_playlist)
-                    SendMessage(hListBox, LB_ADDSTRING, 0, (LPARAM)t.display);
-                RefreshListboxStars();
-                RebuildShuffleOrder();
             }
             InvalidateRect(hMediaBtn, NULL, TRUE);
             LayoutControls(hwnd); // update back button visibility
@@ -15732,15 +19750,25 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     g_undoRemove.push_back({g_playlist[idx], idx});
             // Delete in reverse
             std::sort(toDelete.begin(), toDelete.end(), std::greater<int>());
-            bool stopNeeded = false;
+            // Stop BEFORE erasing, so the resume position is recorded against
+            // the track that was playing, not the row that moves into its place
+            bool stopNeeded = g_currentIndex >= 0 &&
+                std::find(toDelete.begin(), toDelete.end(), g_currentIndex) != toDelete.end();
+            if (stopNeeded) StopAudio();
+            std::vector<char> kill(g_playlist.size(), 0);   // rows erased in one pass after the loop
+            SendMessage(hListBox, WM_SETREDRAW, FALSE, 0);
             for (int idx : toDelete) {
                 if (idx >= 0 && idx < (int)g_playlist.size()) {
-                    if (idx == g_currentIndex) stopNeeded = true;
-                    g_playlist.erase(g_playlist.begin() + idx);
+                    kill[idx] = 1;
                     SendMessage(hListBox, LB_DELETESTRING, idx, 0);
+                    // Rows removed above the playing one shift it up (descending
+                    // order keeps the comparison valid)
+                    if (idx < g_currentIndex) g_currentIndex--;
                 }
             }
-            if (stopNeeded) StopAudio();
+            ErasePlaylistRows(kill);
+            SendMessage(hListBox, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(hListBox, NULL, TRUE);
             RebuildShuffleOrder();
             g_currentIndex = min(g_currentIndex, (int)g_playlist.size() - 1);
             if (!g_playlist.empty())
@@ -15781,21 +19809,31 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 wchar_t* sl = wcsrchr(dir, L'\\');
                 if (sl) {
                     *sl = L'\0';
-                    // Leave any library view (Favorites / playlist) cleanly so
-                    // its saved playlist is restored, then enter browser mode
-                    // exactly like the ★ button does (playback keeps running).
-                    LibRestorePlaylist();
-                    if (!g_mediaActive) {
-                        g_savedPlaylist = g_playlist;
-                        g_mediaActive = true;
+                    // Make the media browser the live view: return to it if it is
+                    // open underneath another view, else open it on top of what
+                    // shows, like the ★ button does (playback keeps running).
+                    if (LiveViewKind() != VIEW_BROWSER) {
+                        int bi = ViewFindInStack(VIEW_BROWSER, L"");
+                        if (bi >= 0) ViewUnwindTo(bi);
+                        if (LiveViewKind() != VIEW_BROWSER) {
+                            ViewPush(false);
+                            g_mediaActive = true;
+                        }
                     }
                     g_browserActive = true;
+                    // A fresh visit: Back at this folder leaves the browser, and
+                    // no stale "return to folder" from an earlier browse applies
+                    g_browserEntryPath = dir;
+                    g_browserReturn = false;
+                    g_browserReturnPath[0] = L'\0';
                     FillBrowser(dir);
                     // Select + reveal the file's row in the browser list
                     for (int i = 0; i < (int)g_browserItems.size(); i++) {
                         if (!g_browserItems[i].isDir &&
                             _wcsicmp(g_browserItems[i].path, g_ctxFilePath) == 0) {
-                            SendMessage(hListBox, LB_SETCURSEL, i, 0);
+                            // LB_SETCURSEL doesn't select in an LBS_EXTENDEDSEL list
+                            SendMessage(hListBox, LB_SETSEL, FALSE, (LPARAM)-1);
+                            SendMessage(hListBox, LB_SETSEL, TRUE, i);
                             SendMessage(hListBox, LB_SETTOPINDEX, max(0, i - 3), 0);
                             break;
                         }
@@ -15806,14 +19844,21 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 }
             }
             break;
-        case IDC_CTX_DOWNLOAD:
-            // Download a Sets.LIVE stream from the playlist right-click
-            if (IsSetsUrl(g_ctxFilePath)) {
-                const wchar_t* nm = (g_ctxTrackIndex >= 0 && g_ctxTrackIndex < (int)g_playlist.size())
-                    ? g_playlist[g_ctxTrackIndex].display : L"download.mp3";
-                SetsDownloadUrl(g_hwnd, g_ctxFilePath, nm);
+        case IDC_CTX_DOWNLOAD: {
+            // Download a Sets.LIVE stream from the playlist right-click.
+            // Copy the URL (the folder picker pumps messages, so playlist pointers can go stale) and
+            // take the file name from the URL, not from the row text.
+            if (g_ctxTrackIndex >= 0 && g_ctxTrackIndex < (int)g_playlist.size() && IsSetsUrl(g_playlist[g_ctxTrackIndex].path)) {
+                std::wstring u = g_playlist[g_ctxTrackIndex].path;
+                wchar_t nm[MAX_PATH];
+                UrlToDisplayName(u.c_str(), nm, _countof(nm));
+                SetsDownloadUrl(g_hwnd, u.c_str(), nm);
+            } else if (IsSetsUrl(g_ctxFilePath)) {
+                std::wstring u = g_ctxFilePath;
+                SetsDownloadUrl(g_hwnd, u.c_str(), L"download.mp3");
             }
             break;
+        }
         case IDC_CTX_FAV_ADD: {
             // Add ALL selected tracks to favorites (falls back to right-clicked one).
             // For stream URLs also remember the display name — the favorites
@@ -15864,7 +19909,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 SaveFavorites();
                 if (g_favActive) {
                     // Favorites view: rebuild so removed rows disappear
+                    // (LibShowTracks re-finds the playing track through its record)
                     LibShowTracks(g_favorites);
+                    InvalidateRect(hListBox, NULL, FALSE);
                 } else {
                     RefreshListboxStars();
                 }
@@ -15943,6 +19990,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             ToggleModernStyle();
             SaveSettings();
             break;
+        case IDM_VIEW_ARTVIEW:
+            if (!g_artViewEnabled) {
+                MessageBox(hwnd,
+                    L"Artwork View is experimental and currently disabled.\n\n"
+                    L"Enable it under Options → Display → Experimental.",
+                    L"Artwork View", MB_ICONINFORMATION);
+            } else if (g_hwndArtView && IsWindow(g_hwndArtView)) {
+                CloseArtView();
+            } else {
+                OpenArtView();
+            }
+            break;
         case IDM_VIEW_COLUMNS:
             ToggleColumnView();
             SaveSettings();
@@ -15954,6 +20013,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         case IDM_PLAY_STOP:      StopAudio();         break;
         case IDM_PLAY_NEXT:      PlayNext();          break;
         case IDM_PLAY_PREV:      PlayPrev();          break;
+        case IDM_PLAY_GOTO:      GoToPlayingTrack();  break;
         case IDM_PLAY_SHUFFLE:
             g_shuffle = !g_shuffle;
             CheckMenuItem(GetMenu(hwnd), IDM_PLAY_SHUFFLE, g_shuffle ? MF_CHECKED : MF_UNCHECKED);
@@ -16020,17 +20080,16 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         case IDM_HELP_ABOUT:
             MessageBox(hwnd,
-                L"BillyPro V0.9.1\n\n"
+                L"BillyPro V0.9.3\n\n"
                 L"Lightweight Music Player\n\n"
-                L"Created by MRJN/CLD.",
+                L"Created by MRJN.",
                 L"About BillyPro", MB_ICONINFORMATION);
             break;
         case IDM_HELP_CONTROLS:
             MessageBox(hwnd,
                 L"Keyboard Controls:\n\n"
                 L"  Space          Play / Pause\n"
-                L"  Left/Right   Seek -/+ 3 sec (hold to scrub)\n"
-                L"  Up/Down      Volume +/- 5%%\n"
+                L"  Left/Right   Seek back / forward (hold to scrub)\n"
                 L"  Scroll Wheel   Volume\n"
                 L"  N/P          Next / Previous\n"
                 L"  F/Ctrl+F     Search playlist\n"
@@ -16096,6 +20155,9 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         // Free the decode stream(s) GaplessProc retired on the mixing thread —
         // it can't free them there, so they're deferred to us via the ring.
         DecDrainFrees();
+        // Stale: the master was replaced or stopped after the mixer posted (1)/(2).
+        // lParam 0 = posted without the master handle, can't be checked.
+        if (wParam != 0 && lParam != 0 && (HSTREAM)lParam != currentStream) break;
         if (wParam == 1) {
             // Gapless transition: GaplessProc already swapped decode streams
             // Activate DTS decoder for the new track (if it's DTS)
@@ -16119,11 +20181,24 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             } else {
                 g_flacDuration = 0; g_flacSampleRate = 0; g_flacSamplesOut = 0;
             }
-            g_currentIndex = g_decNextIdx;
-            g_decNextIdx = -1;
+            {
+                // The pre-loaded index can be stale if the list changed in the last tick before
+                // the hand-over: re-resolve it by path so the UI names the track really playing.
+                int ni = g_decNextIdx;
+                g_decNextIdx = -1;
+                if (ni < 0 || ni >= (int)g_playlist.size() || _wcsicmp(g_playlist[ni].path, g_preloadPath) != 0) {
+                    ni = -1;
+                    for (int i = 0; i < (int)g_playlist.size(); i++)
+                        if (_wcsicmp(g_playlist[i].path, g_preloadPath) == 0) { ni = i; break; }
+                }
+                g_currentIndex = ni;
+                // The pre-loaded track is what plays now, whether or not the list still has it
+                NowPlayingSet(g_preloadPath, g_preloadDisplay);
+                SmartShuffleNotePlayed(g_preloadPath);   // Smart shuffle round / history
+            }
             // New track's Loud makeup gain (cache was warmed by PreloadNext)
-            g_loudNormGain = (g_normalize && g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size())
-                ? ComputeNormGain(g_playlist[g_currentIndex].path) : 1.0f;
+            g_loudNormGain = (g_normalize && g_nowPlaying.valid)
+                ? ComputeNormGain(g_nowPlaying.t.path) : 1.0f;
             if (g_hwnd) LayoutControls(g_hwnd);
             if (hTimeTot) {
                 wchar_t buf[32], tot[40];
@@ -16131,27 +20206,43 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 swprintf_s(tot, L"/ %s", buf);
                 SetWindowText(hTimeTot, tot);
             }
-            SelectPlayingTrack(g_currentIndex);
+            if (g_currentIndex >= 0) SelectPlayingTrack(g_currentIndex);
             UpdatePlayBtn();
             UpdateStatusBar();
             UpdateWindowTitle();
             UpdateTimeDisplays();
             if (hSeekCanvas)   InvalidateRect(hSeekCanvas, NULL, FALSE);
             if (hVolumeCanvas) InvalidateRect(hVolumeCanvas, NULL, FALSE);
+            if (g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size())
+                RecordPlayHistory(g_playlist[g_currentIndex].path, g_playlist[g_currentIndex].display);
+            else if (g_nowPlaying.valid)   // the list no longer has it: still record what plays
+                RecordPlayHistory(g_nowPlaying.t.path, g_nowPlaying.t.display);
+            SmtcUpdateMetadata();
+            if (hListBox) InvalidateRect(hListBox, NULL, FALSE);
             PreloadNext();
         }
         else if (wParam == 2) {
             // Format mismatch — next track has different sample rate or channels.
             // g_decNext still holds the pre-loaded decode stream.
             // Stop the current master and do a full PlayIndex using g_decNext.
+            if (g_recording) StopRecording();   // format changes: the open file/encoder cannot continue
             if (currentStream) { BASS_StreamFree(currentStream); currentStream = 0; }
             // g_decStream already cleared by GaplessProc
             int nextIdx = g_decNextIdx;
             g_decNextIdx = -1;
+            // The pre-loaded index can be stale if the list changed in the last tick before
+            // the hand-over: re-resolve it by path so the UI names the track really playing.
+            if (nextIdx < 0 || nextIdx >= (int)g_playlist.size() || _wcsicmp(g_playlist[nextIdx].path, g_preloadPath) != 0) {
+                nextIdx = -1;
+                for (int i = 0; i < (int)g_playlist.size(); i++)
+                    if (_wcsicmp(g_playlist[i].path, g_preloadPath) == 0) { nextIdx = i; break; }
+            }
             if (nextIdx >= 0 && nextIdx < (int)g_playlist.size()) {
                 // PlayIndex will create a new master stream matching the new format.
                 // Pass g_decNext as the pre-created decode stream.
                 g_currentIndex = nextIdx;
+                NowPlayingSet(g_preloadPath, g_preloadDisplay);   // what plays now
+                SmartShuffleNotePlayed(g_preloadPath);   // Smart shuffle round / history
                 HSTREAM dec = g_decNext;
                 g_decNext = 0;
                 // Activate DTS if applicable
@@ -16181,6 +20272,13 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_decStream = dec;
                 currentStream = BASS_StreamCreate(ci.freq, ci.chans, BASS_SAMPLE_FLOAT,
                     GaplessProc, g_hwnd);
+                if (!currentStream) {
+                    // No output for the new format (as in PlayIndex): free the decode
+                    // stream and decoders, nothing plays — the record is cleared too
+                    StopAudio();
+                    UpdateThumbButtons();
+                    break;
+                }
                 g_masterFreq  = ci.freq;
                 g_masterChans = ci.chans;
                 if (currentStream) {
@@ -16194,14 +20292,23 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     BASS_ChannelPlay(currentStream, FALSE);
                     SetTimer(g_hwnd, IDT_PLAYBACK, 16, NULL);
                 }
+                if (hTimeTot) {
+                    wchar_t buf[32], tot[40];
+                    FormatTime(GetTrackLength(), buf, _countof(buf));
+                    swprintf_s(tot, L"/ %s", buf);
+                    SetWindowText(hTimeTot, tot);
+                }
                 if (g_hwnd) LayoutControls(g_hwnd);
                 SelectPlayingTrack(g_currentIndex);
                 UpdatePlayBtn(); UpdateStatusBar(); UpdateWindowTitle(); UpdateTimeDisplays();
                 SmtcUpdateMetadata(); SmtcUpdatePlaybackStatus();
+                RecordPlayHistory(g_playlist[g_currentIndex].path, g_playlist[g_currentIndex].display);
+                if (hListBox) InvalidateRect(hListBox, NULL, FALSE);
                 if (hSeekCanvas) InvalidateRect(hSeekCanvas, NULL, FALSE);
                 if (hVolumeCanvas) InvalidateRect(hVolumeCanvas, NULL, FALSE);
                 PreloadNext();
             }
+            else StopAudio();   // next track left the list: close the pre-load and reset the UI
         }
         else {
             // End-of-stream (wParam == 0, posted by EndSyncProc). lParam is the
@@ -16269,6 +20376,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_THUMB_READY: {
         ThumbUrlJob* j = (ThumbUrlJob*)wParam;
         if (j) {
+            if (g_thumbJobs > 0) g_thumbJobs--;
             auto it = g_thumbCache.find(j->key);
             if (it != g_thumbCache.end() && it->second == (HBITMAP)1)
                 it->second = j->bm;                    // may be NULL = no art
@@ -16278,6 +20386,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (hListBox) InvalidateRect(hListBox, NULL, FALSE);
         break;
     }
+
+    // Artwork view: stream artwork fetched on a worker thread
+    case WM_AV_ART_READY:
+        AvOnArtFetched((AvArtJob*)wParam);
+        break;
 
     // Sets.LIVE download progress/done when started from the playlist right-click
     // (_TRUNCATE: name[260] + dir[260] can exceed the buffer — swprintf_s would
@@ -16305,14 +20418,30 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         }
         break;
 
+    case WM_ENDSESSION:
+        // Shutdown/logoff: the process is killed after this returns; WM_DESTROY never runs.
+        if (wParam) {
+            if (g_recording) StopRecording();
+            SaveSession();
+            if (currentStream && g_decStream && g_nowPlaying.valid)   // the playing track's own record
+                UpdatePlayHistoryPos(g_nowPlaying.t.path, GetPlayPos());
+            // Options still open: its WM_DESTROY rolls back unsaved live changes before saving
+            if (g_hwndOptions && IsWindow(g_hwndOptions)) DestroyWindow(g_hwndOptions);
+            if (g_hwndConvert && IsWindow(g_hwndConvert)) DestroyWindow(g_hwndConvert);   // aborts + deletes a partial output
+            SaveSettings();
+        }
+        return 0;
+
     case WM_DESTROY:
         if (g_recording) StopRecording();   // finalize FLAC so file is seekable
         SaveSession();  // save playlist/track/position before stopping audio
         // Remember the resume position for Play History before streams are freed
-        if (currentStream && g_decStream && g_currentIndex >= 0 && g_currentIndex < (int)g_playlist.size())
-            UpdatePlayHistoryPos(g_playlist[g_currentIndex].path, GetPlayPos());
+        if (currentStream && g_decStream && g_nowPlaying.valid)   // the playing track's own record
+            UpdatePlayHistoryPos(g_nowPlaying.t.path, GetPlayPos());
         ClearThumbCache();
         if (g_thumbPlaceholder) { DeleteObject(g_thumbPlaceholder); g_thumbPlaceholder = NULL; }
+        // Its WM_DESTROY rolls back uncommitted hotkey edits; do that before saving
+        if (g_hwndOptions && IsWindow(g_hwndOptions)) DestroyWindow(g_hwndOptions);
         SaveSettings();
         RemoveTrayIcon();
         KillTimer(g_hwnd, IDT_PLAYBACK);
@@ -16321,6 +20450,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (g_hwndInfo && IsWindow(g_hwndInfo))        DestroyWindow(g_hwndInfo);
         if (g_hwndConvert && IsWindow(g_hwndConvert))  DestroyWindow(g_hwndConvert);
         if (g_hwndAssoc && IsWindow(g_hwndAssoc))      DestroyWindow(g_hwndAssoc);
+        if (g_hwndArtView && IsWindow(g_hwndArtView))  DestroyWindow(g_hwndArtView);
         FreeArtBytes();
         DragAcceptFiles(hwnd, FALSE);
         if (g_decNext) { BASS_StreamFree(g_decNext); g_decNext = 0; }
@@ -16345,6 +20475,17 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         if (g_brList)   DeleteObject(g_brList);
         if (g_brMenu)   DeleteObject(g_brMenu);
         PostQuitMessage(0);
+        return 0;
+    }
+
+    // Explorer restarted: the shell dropped our tray icon, so add it again
+    if (g_WM_TASKBARCREATED && msg == g_WM_TASKBARCREATED) {
+        if (g_trayAdded) {
+            g_trayAdded = false;
+            AddTrayIcon(hwnd);
+            if (g_trayAdded) UpdateTrayTooltip();
+            else if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+        }
         return 0;
     }
 
@@ -16383,6 +20524,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 // ============================================================
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
 {
+    // Secure-CRT calls (swprintf_s, wcscpy_s, ...) fast-fail the whole process when a
+    // result doesn't fit its buffer. A too-long path must not kill the player: make
+    // them fail soft instead (empty buffer + error return).
+    _set_invalid_parameter_handler([](const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, uintptr_t) {});
     // Load multi-instance preference from INI before the mutex check
     // Must use the same path as GetIniPath() — %APPDATA%\BillyPro\BillyPro.ini
     bool multiInstPref = false;
@@ -16409,8 +20554,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
             // Replace mode: send the file path to the existing instance via WM_COPYDATA
             wchar_t filePath[MAX_PATH] = {};
             wchar_t* p = cmdLine;
-            if (*p == L'"') { p++; wchar_t* e = wcschr(p, L'"'); if (e) { wcsncpy_s(filePath, p, e-p); } else wcsncpy_s(filePath, p, _TRUNCATE); }
+            if (*p == L'"') { p++; wchar_t* e = wcschr(p, L'"'); if (e) { size_t n = (size_t)(e - p); wcsncpy_s(filePath, p, n < _countof(filePath) - 1 ? n : _countof(filePath) - 1); } else wcsncpy_s(filePath, p, _TRUNCATE); }
             else wcsncpy_s(filePath, p, _TRUNCATE);
+            // The running instance has its own current directory: send an absolute path
+            if (filePath[0] && !wcsstr(filePath, L"://")) {
+                wchar_t full[MAX_PATH];
+                DWORD n = GetFullPathNameW(filePath, MAX_PATH, full, NULL);
+                if (n > 0 && n < MAX_PATH) wcscpy_s(filePath, full);
+            }
+            // Let the running instance bring itself to the front (a background process may not)
+            DWORD pid = 0; GetWindowThreadProcessId(ex, &pid);
+            if (pid) AllowSetForegroundWindow(pid);
             COPYDATASTRUCT cds = {};
             cds.dwData = COPYDATAID_OPENFILE;
             cds.cbData = (DWORD)((wcslen(filePath) + 1) * sizeof(wchar_t));
@@ -16474,6 +20628,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
     AppendMenu(hPlay, MF_SEPARATOR, 0, NULL);
     AppendMenu(hPlay, MF_STRING, IDM_PLAY_PREV,      L"Previous\tP");
     AppendMenu(hPlay, MF_STRING, IDM_PLAY_NEXT,      L"Next\tN");
+    {
+        // Show the ACTUAL current binding (customizable in Options > Hotkeys)
+        wchar_t gotoBind[80]; HkFormatBinding(HK_GOTOPLAYING, gotoBind, 80);
+        wchar_t gotoLbl[160];
+        if (wcscmp(gotoBind, L"(none)") == 0)
+            wcscpy_s(gotoLbl, L"Go to Playing Track");
+        else
+            _snwprintf_s(gotoLbl, _countof(gotoLbl), _TRUNCATE, L"Go to Playing Track\t%s", gotoBind);
+        AppendMenu(hPlay, MF_STRING, IDM_PLAY_GOTO, gotoLbl);
+    }
     AppendMenu(hPlay, MF_SEPARATOR, 0, NULL);
     AppendMenu(hPlay, MF_STRING, IDM_PLAY_SHUFFLE,   L"Shuffle\tS");
     AppendMenu(hPlay, MF_STRING, IDM_PLAY_REPEAT,    L"Repeat\tR");
@@ -16481,6 +20645,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
     AppendMenu(hView, MF_STRING, IDM_VIEW_DARKMODE,  L"Dark Mode");
     AppendMenu(hView, MF_STRING, IDM_VIEW_MODERN,   L"Modern Style");
     AppendMenu(hView, MF_STRING, IDM_VIEW_COLUMNS,  L"Column View");
+    AppendMenu(hView, MF_STRING, IDM_VIEW_ARTVIEW,  L"Artwork View");
 
     AppendMenu(hOpts, MF_STRING, IDM_OPTIONS, L"Options...");
 
@@ -16542,11 +20707,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
         if (*p == L'"') {
             p++;
             wchar_t* e = wcschr(p, L'"');
-            if (e) { wcsncpy_s(filePath, p, e - p); }
+            // Clamp: an explicit count >= the buffer size aborts instead of truncating
+            if (e) { size_t n = (size_t)(e - p); wcsncpy_s(filePath, p, n < _countof(filePath) - 1 ? n : _countof(filePath) - 1); }
             else { wcsncpy_s(filePath, p, _TRUNCATE); }
         }
         else {
             wcsncpy_s(filePath, p, _TRUNCATE);
+        }
+        // Resolve relative paths ("song.mp3"): the folder is derived from the path below
+        if (filePath[0] && !wcsstr(filePath, L"://")) {
+            wchar_t full[MAX_PATH];
+            DWORD n = GetFullPathNameW(filePath, MAX_PATH, full, NULL);
+            if (n > 0 && n < MAX_PATH) wcscpy_s(filePath, full);
         }
 
         DWORD a = GetFileAttributes(filePath);
@@ -16578,6 +20750,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
                     }
                 }
                 PlayIndex(startIdx);
+                // Fresh list — always reveal the file the user opened
+                GoToPlayingTrack();
             }
         }
     }
@@ -16601,8 +20775,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
     // Sync column view now that playlist is loaded
     if (g_columnView) SyncColumnView();
 
-    ShowWindow(hwnd, nCmdShow);
-    UpdateWindow(hwnd);
+    // Experimental Artwork View: if the app was last closed while in it,
+    // start DIRECTLY in the compact view — no main-window flash first
+    // (the MusicBee slow-switch complaint this feature answers).
+    if (g_artViewEnabled && g_artViewStartActive) {
+        OpenArtView();
+    } else {
+        ShowWindow(hwnd, nCmdShow);
+        UpdateWindow(hwnd);
+    }
 
     MSG msg = {};
     while (GetMessage(&msg, NULL, 0, 0)) {
@@ -16697,6 +20878,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
                     SendMessage(hSearchEdit, EM_GETSEL, (WPARAM)&selStart, (LPARAM)&selEnd);
                     int len = (int)wcslen(txt);
                     int pos = (int)selStart;
+                    if (pos > len) pos = len;   // txt holds at most 511 chars; the caret can be further
                     if (msg.wParam == VK_DELETE) {
                         // Find end of next word
                         int e = pos;
